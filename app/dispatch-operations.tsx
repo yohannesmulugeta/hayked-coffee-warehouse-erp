@@ -1,4 +1,5 @@
 "use client";
+import { ExcelExportButton } from "./excel-export-button";
 
 import {
   AlertTriangle,
@@ -22,7 +23,6 @@ import {
 } from "./release-workflow";
 import {
   createDispatchDraft,
-  decideCreditOverride,
   dispatchRpc,
   loadDispatchData,
   postEcxTransfer,
@@ -32,10 +32,15 @@ import {
   type DispatchData,
   type DispatchRow,
 } from "@/lib/erp-data";
+import Link from "next/link";
+import { operationUrl } from "@/lib/operation-records";
+import { EcxExitForm } from "./ecx-exit-form";
+import { QuantityCheckPanel } from "./quantity-check-panel";
+import { EvidenceUploader } from "./workflow-ui";
 
 export const dispatchViews = ["Dispatch", "Ownership Transfers"];
 type Tab =
-  "New dispatch" | "Release readiness" | "Dispatches" | "ECX transfers";
+  "New dispatch" | "Release readiness" | "Loading & exit" | "Dispatches" | "ECX transfers";
 type DispatchLineDraft = {
   key: number;
   lotId: string;
@@ -91,9 +96,11 @@ function Empty({ title, copy }: { title: string; copy: string }) {
 
 export function DispatchOperations({
   activeView,
+  focusId,
   onNavigate,
 }: {
   activeView: string;
+  focusId?: string;
   onNavigate?: (intent: { view: string; reportType?: "Dispatch" }) => void;
 }) {
   const [tab, setTab] = useState<Tab>("New dispatch");
@@ -122,7 +129,7 @@ export function DispatchOperations({
   const [transferKg, setTransferKg] = useState(6000);
   const [transferLotId, setTransferLotId] = useState("");
   const [destinationClientId, setDestinationClientId] = useState("");
-  const [transferApproverId, setTransferApproverId] = useState("");
+  const [transferBags, setTransferBags] = useState(0);
   const [signedInstructionReference, setSignedInstructionReference] =
     useState("");
   const [transferChecks, setTransferChecks] = useState({
@@ -171,6 +178,12 @@ export function DispatchOperations({
     // eslint-disable-next-line react-hooks/set-state-in-effect
     void reload();
   }, []);
+  useEffect(() => {
+    if (!focusId || !data?.dispatches.some((item) => item.id === focusId)) return;
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- restore a direct record link after data loads
+    setSelectedDispatchId(focusId);
+    setTab("Dispatches");
+  }, [data, focusId]);
 
   const clients = data?.clients ?? [];
   const lots = data?.lots ?? [];
@@ -287,14 +300,11 @@ export function DispatchOperations({
   const transferSourceClient = clients.find(
     (item) => item.id === transferLot?.client_id,
   );
-  const transferApprovers = (data?.profiles ?? []).filter(
-    (item) =>
-      item.active && ["system_admin", "warehouse_manager"].includes(item.role),
-  );
   const transfer = evaluateOwnershipTransfer({
     sourceKg: Number(transferLot?.quantity_kg ?? 0),
     transferKg,
     ...transferChecks,
+    haykedApproved: true,
   });
   const selectedEcx = data?.ecxTransfers.find(
     (item) => item.id === selectedEcxId,
@@ -416,19 +426,6 @@ export function DispatchOperations({
     }
   }
 
-  async function decideCredit(decision: "APPROVED" | "REJECTED") {
-    if (!selectedCredit) return;
-    try {
-      await decideCreditOverride(selectedCredit.id, decision);
-      await reload();
-      setMessage(`Credit override ${decision.toLowerCase()}.`);
-    } catch (error) {
-      setMessage(
-        error instanceof Error ? error.message : "Credit decision failed.",
-      );
-    }
-  }
-
   async function saveReadiness(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!selectedDispatch) return;
@@ -531,11 +528,10 @@ export function DispatchOperations({
     if (
       !transferLotId ||
       !destinationClientId ||
-      !transferApproverId ||
       !signedInstructionReference.trim()
     ) {
       setMessage(
-        "Select the source lot, destination client, signed instruction, and independent approver.",
+        "Select the source batch, destination client, actual bags and signed instruction.",
       );
       return;
     }
@@ -549,11 +545,12 @@ export function DispatchOperations({
         destinationClientId,
         quantityKg: transferKg,
         signedInstructionPath: signedInstructionReference.trim(),
-        haykedApprovedBy: transferApproverId,
+        bagCount: transferBags,
+        sourceConfirmed: transferChecks.sourceApproved,
+        destinationConfirmed: transferChecks.destinationAccepted,
       });
       await reload();
       setDestinationClientId("");
-      setTransferApproverId("");
       setSignedInstructionReference("");
       setTransferChecks({
         signedInstruction: false,
@@ -563,7 +560,7 @@ export function DispatchOperations({
         hasHold: false,
       });
       setMessage(
-        "Ownership transfer posted. The destination child lot is now available without changing physical warehouse stock.",
+        "Ownership transfer submitted for independent approval. Stock ownership remains unchanged until approval.",
       );
     } catch (error) {
       setMessage(
@@ -655,25 +652,7 @@ export function DispatchOperations({
                     ))}
                 </select>
               </label>
-              <label>
-                Independent Hayked approver
-                <select
-                  required
-                  value={transferApproverId}
-                  onChange={(event) =>
-                    setTransferApproverId(event.target.value)
-                  }
-                >
-                  <option value="" disabled>
-                    Select approver
-                  </option>
-                  {transferApprovers.map((item) => (
-                    <option key={item.id} value={item.id}>
-                      {item.full_name} - {item.role.replaceAll("_", " ")}
-                    </option>
-                  ))}
-                </select>
-              </label>
+              <label>Actual bags transferred<input type="number" required min="1" max={transferLot?.bag_count ?? 0} value={transferBags} onChange={event => setTransferBags(Number(event.target.value))} /></label>
               <label>
                 Signed instruction reference
                 <input
@@ -723,7 +702,6 @@ export function DispatchOperations({
                 signedInstruction: "Signed transfer instruction attached",
                 sourceApproved: "Source-client representative approved",
                 destinationAccepted: "Destination client accepted",
-                haykedApproved: "Independent Hayked approval confirmed",
                 hasHold: "Unpaid-release or legal hold exists",
               }).map(([key, label]) => (
                 <label
@@ -760,12 +738,11 @@ export function DispatchOperations({
               disabled={
                 !transfer.valid ||
                 !destinationClientId ||
-                !transferApproverId ||
-                !signedInstructionReference.trim()
+                          !signedInstructionReference.trim()
               }
             >
               <ShieldCheck size={16} />
-              Post ownership transfer
+              Submit ownership transfer for approval
             </button>
           </section>
           <aside className="transfer-result">
@@ -813,6 +790,7 @@ export function DispatchOperations({
           [
             "New dispatch",
             "Release readiness",
+            "Loading & exit",
             "Dispatches",
             "ECX transfers",
           ] as Tab[]
@@ -1069,6 +1047,20 @@ export function DispatchOperations({
         </form>
       )}
 
+      {tab === "Loading & exit" && <section className="record-panel">
+        <h2>Loading and exit verification</h2>
+        <p>Select an approved dispatch, record actual measurements, then submit for independent exit approval.</p>
+        <label>Dispatch<select value={selectedDispatchId} onChange={event => setSelectedDispatchId(event.target.value)}>
+          <option value="">Select a dispatch</option>
+          {(data?.dispatches ?? []).filter(item => ["APPROVED", "POSTED"].includes(item.status)).map(item => <option key={item.id} value={item.id}>{item.dispatch_number} — {item.status}</option>)}
+        </select></label>
+        {selectedDispatch && ["APPROVED", "POSTED"].includes(selectedDispatch.status) && <>
+          <Link className="secondary-button" href={operationUrl("DISPATCH_ORDER", selectedDispatch.id)}>Open delivery note / Print / Save as PDF</Link><Link className="secondary-button" href={`${operationUrl("DISPATCH_ORDER", selectedDispatch.id)}?document=exit`}>Final gate-exit permit</Link>
+          <EvidenceUploader key={selectedDispatch.id} reference={{ type: "DISPATCH_ORDER", id: selectedDispatch.id, label: selectedDispatch.dispatch_number }} documentType="SIGNED_OPERATION_RECORD" label="Dispatch evidence" help="Attach the delivery note, scale ticket, or dispatch photo." />
+          {selectedDispatch.status === "APPROVED" && <QuantityCheckPanel key={selectedDispatch.id} stage="DISPATCH_EXIT" referenceId={selectedDispatch.id} expectedKg={Number(selectedDispatch.quantity_kg)} expectedBags={selectedDispatch.bag_count} transport={selectedDispatch} canRecord onChanged={reload} />}
+        </>}
+      </section>}
+
       {tab === "Release readiness" &&
         (selectedDispatch ? (
           <div className="release-layout">
@@ -1193,26 +1185,11 @@ export function DispatchOperations({
                       {selectedCredit.document_reference}
                     </p>
                   </div>
-                  {selectedCredit.status === "PENDING" && (
-                    <span className="request-actions">
-                      <button
-                        type="button"
-                        onClick={() => decideCredit("APPROVED")}
-                      >
-                        Approve
-                      </button>
-                      <button
-                        className="reject"
-                        type="button"
-                        onClick={() => decideCredit("REJECTED")}
-                      >
-                        Reject
-                      </button>
-                    </span>
-                  )}
+                  {selectedCredit.status === "PENDING" && <Link className="secondary-button" href={operationUrl("CREDIT_OVERRIDE", selectedCredit.id)}>Open full Finance review</Link>}
                 </div>
               )}
               <div className="release-actions">
+                {selectedDispatch.status === "DRAFT" && <Link className="secondary-button" href={operationUrl("DISPATCH_ORDER", selectedDispatch.id)}>Edit draft quantities</Link>}
                 {selectedDispatch.status === "DRAFT" && (
                   <button
                     className="primary-button"
@@ -1222,36 +1199,8 @@ export function DispatchOperations({
                     Submit for approval <ArrowRight size={14} />
                   </button>
                 )}
-                {selectedDispatch.status === "AWAITING_APPROVAL" && (
-                  <button
-                    className="primary-button"
-                    type="button"
-                    disabled={
-                      !gates?.agreementActive ||
-                      !gates?.representativeValid ||
-                      !gates?.stockReserved ||
-                      !gates?.documentsReady ||
-                      !gates?.financeCleared ||
-                      !gates?.noHold ||
-                      !gates?.weighbridgeReady
-                    }
-                    onClick={() => advanceDispatch("approve_dispatch")}
-                  >
-                    <ShieldCheck size={15} />
-                    Approve dispatch
-                  </button>
-                )}
-                {selectedDispatch.status === "APPROVED" && (
-                  <button
-                    className="primary-button"
-                    type="button"
-                    disabled={!ready}
-                    onClick={() => advanceDispatch("post_dispatch_v2")}
-                  >
-                    <Truck size={15} />
-                    Post dispatch
-                  </button>
-                )}
+                {selectedDispatch.status === "AWAITING_APPROVAL" && <Link className="primary-button" href={operationUrl("DISPATCH_ORDER", selectedDispatch.id)}>Open complete approval review</Link>}
+                {selectedDispatch.status === "APPROVED" && <button className="primary-button" type="button" onClick={() => setTab("Loading & exit")}>Record loading and exit measurements</button>}
                 {selectedDispatch.status === "POSTED" && (
                   <Status value="POSTED" />
                 )}
@@ -1261,7 +1210,7 @@ export function DispatchOperations({
               <div>
                 {ready ? <Check size={30} /> : <AlertTriangle size={30} />}
                 <strong>
-                  {ready ? "Ready for release" : "Release blocked"}
+                  {selectedDispatch.status === "POSTED" ? "Dispatched" : selectedDispatch.status === "APPROVED" ? "Approved, awaiting exit check" : ready ? "Ready for approval" : "Release blocked"}
                 </strong>
                 <span>
                   {Object.values(gates ?? {}).filter((value) => !value).length}{" "}
@@ -1302,7 +1251,7 @@ export function DispatchOperations({
         ))}
 
       {tab === "Dispatches" && (
-        <section className="record-panel">
+        <section className="record-panel"><ExcelExportButton report={{title:"Dispatch register",rows:(data?.dispatches ?? []).map(row=>({Dispatch:row.dispatch_number,Date:row.dispatch_date,Client:clientById.get(row.client_id) ?? "Unknown",Destination:row.destination,Bags:row.bag_count,"Weight kg":Number(row.quantity_kg),Status:row.status}))}} />
           <div className="record-table dispatch-cols">
             <div className="table-head">
               <span>Dispatch</span>
@@ -1332,6 +1281,7 @@ export function DispatchOperations({
                 </span>
                 <span>
                   <Status value={item.status} />
+                  {item.status === "POSTED" && <Link className="link-button" href={operationUrl("DISPATCH_ORDER", item.id)} onClick={event => event.stopPropagation()}>Print delivery note / PDF</Link>}
                 </span>
               </div>
             ))}
@@ -1551,7 +1501,7 @@ export function DispatchOperations({
                   <small>Owner remains {ecxClient?.legal_name}</small>
                 </div>
               </section>
-              <section className="ecs-receipt">
+              <div><EcxExitForm key={selectedEcx.id} transfer={selectedEcx} onChanged={reload} /><section className="ecs-receipt">
                 <h2>Destination receipt</h2>
                 <label>
                   Received weight (kg)
@@ -1616,6 +1566,7 @@ export function DispatchOperations({
                   type="button"
                   disabled={
                     selectedEcx.status !== "IN_TRANSIT" ||
+                    selectedEcx.gate_exit_status === "PENDING" ||
                     !ecxResult?.valid ||
                     !ecxDestinationSection.trim() || !ecxDestinationDocument.trim()
                   }
@@ -1626,7 +1577,7 @@ export function DispatchOperations({
                     ? "Receipt already posted"
                     : "2. Post destination receipt"}
                 </button>
-              </section>
+              </section></div>
             </div>
           )}
         </div>

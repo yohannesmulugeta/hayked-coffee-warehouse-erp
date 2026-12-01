@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "engines": {
-    "node": ">=22.13.0"
+    "node": "24.x"
   },
   "scripts": {
     "dev": "vinext dev",
@@ -13,17 +13,19 @@
     "typecheck": "tsc --noEmit -p tsconfig.next.json",
     "test:db": "supabase test db",
     "test:bundle": "node scripts/check-client-bundles.mjs",
-    "test": "npm run build && npm run test:bundle && node --experimental-strip-types --test tests/rendered-html.test.mjs tests/grn-workflow.test.mjs tests/processing-workflow.test.mjs tests/warehouse-control-rules.test.mjs tests/release-workflow.test.mjs tests/finance-rules.test.mjs tests/management-rules.test.mjs tests/supabase-foundation.test.mjs tests/warehouse-controls-persistence.test.mjs tests/agreement-storage-rates.test.mjs tests/enterprise-features.test.mjs tests/processing-lot-concurrency.test.mjs tests/ux-simplification.test.mjs tests/role-permissions.test.mjs tests/ui-format.test.mjs tests/phase2-ui.test.mjs tests/health-route.test.mjs tests/processing-simple-workflow.test.mjs tests/laboratory-pdf.test.mjs",
-    "lint": "eslint . --ignore-pattern dist --ignore-pattern .next",
+    "test": "npm run build && npm run test:bundle && node --experimental-strip-types --test tests/rendered-html.test.mjs tests/grn-workflow.test.mjs tests/processing-workflow.test.mjs tests/warehouse-control-rules.test.mjs tests/release-workflow.test.mjs tests/finance-rules.test.mjs tests/crop-seasons.test.mjs tests/price-version-rules.test.mjs tests/document-milestones.test.mjs tests/excel-export.test.mjs tests/coffee-processing-methods.test.mjs tests/management-rules.test.mjs tests/supabase-foundation.test.mjs tests/warehouse-controls-persistence.test.mjs tests/agreement-storage-rates.test.mjs tests/enterprise-features.test.mjs tests/processing-lot-concurrency.test.mjs tests/ux-simplification.test.mjs tests/role-permissions.test.mjs tests/ui-format.test.mjs tests/phase2-ui.test.mjs tests/health-route.test.mjs tests/processing-simple-workflow.test.mjs tests/laboratory-pdf.test.mjs tests/production-rules.test.mjs tests/warehouse-paper.test.mjs tests/operation-review.test.mjs",
+    "lint": "eslint . --ignore-pattern dist --ignore-pattern .next --ignore-pattern tmp",
     "db:generate": "drizzle-kit generate"
   },
   "dependencies": {
     "@supabase/ssr": "0.12.4",
     "@supabase/supabase-js": "2.111.0",
     "drizzle-orm": "0.45.2",
+    "exceljs": "4.4.0",
     "lucide-react": "^0.468.0",
     "next": "16.2.12",
     "pdf-lib": "1.17.1",
+    "qrcode": "^1.5.4",
     "react": "19.2.8",
     "react-dom": "19.2.8"
   },
@@ -31,6 +33,7 @@
     "@cloudflare/vite-plugin": "1.54.2",
     "@tailwindcss/postcss": "4.2.1",
     "@types/node": "22.19.19",
+    "@types/qrcode": "^1.5.6",
     "@types/react": "19.2.14",
     "@types/react-dom": "19.2.3",
     "@vitejs/plugin-react": "6.1.1",

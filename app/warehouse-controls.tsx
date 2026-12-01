@@ -1,4 +1,5 @@
 "use client";
+import { ExcelExportButton } from "./excel-export-button";
 
 import {
   AlertTriangle,
@@ -29,12 +30,13 @@ import {
   postBagPrintingOrder,
   postGeneratorRequest,
   postLabourEntry,
-  postManualService,
   recordStorageRent,
   postStorageLoss,
   type WarehouseControlData,
 } from "@/lib/erp-data";
 import { EvidenceUploader } from "./workflow-ui";
+import { ServiceJobs } from "./service-jobs";
+import { EmptyBagControl } from "./empty-bag-control";
 
 export const warehouseControlViews = [
   "Storage Loss",
@@ -98,7 +100,7 @@ export function WarehouseControls({
   onNavigate,
 }: {
   activeView: string;
-  onNavigate?: (intent: { view: string }) => void;
+  onNavigate?: (intent: { view: string; financeTab?: "Storage Review" }) => void;
 }) {
   const [message, setMessage] = useState("");
   const [databaseError, setDatabaseError] = useState("");
@@ -141,19 +143,7 @@ export function WarehouseControls({
   const [labourNote, setLabourNote] = useState("");
   const [labourReference, setLabourReference] = useState("");
 
-  const [manualClientId, setManualClientId] = useState("");
-  const [manualOrderId, setManualOrderId] = useState("");
-  const [manualServiceCode, setManualServiceCode] = useState("PROCESSING");
-  const [manualServiceDate, setManualServiceDate] = useState(new Date().toISOString().slice(0, 10));
-  const [manualDescription, setManualDescription] = useState("");
-  const [manualQuantity, setManualQuantity] = useState(1);
-  const [manualRateId, setManualRateId] = useState("");
-  const [manualUnit, setManualUnit] = useState("kg");
-  const [manualUnitPrice, setManualUnitPrice] = useState(0);
-  const [manualApproverId, setManualApproverId] = useState("");
-  const [manualEvidenceReference, setManualEvidenceReference] = useState("");
-  const [manualNote, setManualNote] = useState("");
-  const [manualBusy, setManualBusy] = useState(false);
+
 
   const [activeServiceTab, setActiveServiceTab] =
     useState<ServiceWorkspaceTab>("LABOUR");
@@ -216,10 +206,7 @@ export function WarehouseControls({
           item.role,
         ),
     ) ?? [];
-  const manualOrders = data?.processingOrders.filter((item) => item.client_id === manualClientId && item.status === "POSTED") ?? [];
-  const manualNeedsProcessingOrder = ["PROCESSING", "HULLING", "CLEANING"].includes(manualServiceCode);
-  const manualRates = data?.serviceRates.filter((item) => item.service_code === manualServiceCode && item.effective_from <= manualServiceDate && (!item.effective_to || item.effective_to >= manualServiceDate)) ?? [];
-  const selectedManualRate = manualRates.find((item) => item.id === manualRateId);
+
   const activeRentLotIds = new Set((data?.storageRentRecords ?? []).filter((item) => item.status === "ACTIVE").map((item) => item.lot_id));
   const rentLots = data?.lots.filter((item) => item.client_id === rentClientId && Number(item.quantity_kg) > 0 && !activeRentLotIds.has(item.id)) ?? [];
   const lossLots =
@@ -263,9 +250,8 @@ export function WarehouseControls({
         item.client_id === generatorClientId &&
         ["IN_PROCESS", "POSTED"].includes(item.status),
     ) ?? [];
-  const labourAddition = Number(
-    data?.labourSettings.find((item) => item.active)?.fixed_addition_etb ?? 10,
-  );
+  const labourSetting = data?.labourSettings.find((item) => item.active && item.effective_from <= labourDate && (!item.effective_to || item.effective_to >= labourDate));
+  const labourAddition = Number(labourSetting?.fixed_addition_etb ?? 0);
   const labourCharge = calculateLabourCharge(labourInternal, labourAddition);
   const labourOrders =
     data?.processingOrders.filter(
@@ -426,7 +412,7 @@ export function WarehouseControls({
 
   async function addLabour(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!labourClientId || !labourCharge.valid) {
+    if (!labourClientId || !labourSetting || !labourCharge.valid) {
       setMessage("Select a client and enter a valid internal labour cost.");
       return;
     }
@@ -452,7 +438,7 @@ export function WarehouseControls({
         title: "Labour voucher or evidence",
       });
       setMessage(
-        `${posted.labour_number} recorded. Internal cost ETB ${Number(posted.internal_cost_etb).toLocaleString()} and client service charge ETB ${Number(posted.client_charge_etb).toLocaleString()} remain separate.`,
+        `${posted.labour_number} submitted for independent approval. Worker payments and client billing remain linked to this activity.`,
       );
       setLabourNote("");
       setLabourReference("");
@@ -462,46 +448,6 @@ export function WarehouseControls({
           ? error.message
           : "Labour entry could not be recorded.",
       );
-    }
-  }
-
-  async function addManualService(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    if (!manualClientId || !manualApproverId || !selectedManualRate || (manualNeedsProcessingOrder && !manualOrderId)) {
-      setMessage("Select the client, an approved catalog rate, completed processing order when required, and independent approver.");
-      return;
-    }
-    setManualBusy(true);
-    try {
-      const posted = await postManualService({
-        clientId: manualClientId,
-        serviceCode: manualServiceCode,
-        serviceDate: manualServiceDate,
-        description: manualDescription,
-        quantity: manualQuantity,
-        unitLabel: selectedManualRate.unit_label,
-        unitPrice: Number(selectedManualRate.unit_price),
-        approvedBy: manualApproverId,
-        processingOrderId: manualOrderId || null,
-        evidenceReference: manualEvidenceReference,
-        note: manualNote,
-      });
-      await reload();
-      setLastEvidence({
-        type: "MANUAL_SERVICE",
-        id: posted.id,
-        label: posted.service_number,
-        documentType: "SERVICE_EVIDENCE",
-        title: "Service evidence",
-      });
-      setMessage(`${posted.service_number} recorded manually as an unbilled ${manualServiceCode.toLowerCase()} service. No processing status created this charge automatically.`);
-      setManualDescription("");
-      setManualEvidenceReference("");
-      setManualNote("");
-    } catch (error) {
-      setMessage(error instanceof Error ? error.message : "The service could not be recorded.");
-    } finally {
-      setManualBusy(false);
     }
   }
 
@@ -934,6 +880,8 @@ export function WarehouseControls({
           copy="Bag ownership and movements remain separate from coffee stock."
         />
         {notice}
+        <EmptyBagControl onBilling={onNavigate ? () => onNavigate({ view: "Finance", financeTab: "Storage Review" }) : undefined} />
+        <h2 className="bag-printing-heading">Bag printing</h2>
         <section className="bag-summary">
           <article>
             <Archive size={19} />
@@ -1088,7 +1036,7 @@ export function WarehouseControls({
         {notice}
         <section className="service-workspace-tabs" role="tablist" aria-label="Labour and service workspaces">
           <button role="tab" aria-selected={activeServiceTab === "LABOUR"} className={activeServiceTab === "LABOUR" ? "active" : ""} type="button" onClick={() => setActiveServiceTab("LABOUR")}><UsersRound size={18} /><span><strong>Labour</strong><small>Record Hayked cost and client charge</small></span></button>
-          <button role="tab" aria-selected={activeServiceTab === "SERVICES"} className={activeServiceTab === "SERVICES" ? "active" : ""} type="button" onClick={() => setActiveServiceTab("SERVICES")}><Archive size={18} /><span><strong>Services</strong><small>Processing and other completed work</small></span></button>
+          <button role="tab" aria-selected={activeServiceTab === "SERVICES"} className={activeServiceTab === "SERVICES" ? "active" : ""} type="button" onClick={() => setActiveServiceTab("SERVICES")}><Archive size={18} /><span><strong>Services</strong><small>Request, approve and complete work</small></span></button>
           <button role="tab" aria-selected={activeServiceTab === "RENT"} className={activeServiceTab === "RENT" ? "active" : ""} type="button" onClick={() => setActiveServiceTab("RENT")}><Banknote size={18} /><span><strong>Warehouse Rent</strong><small>Record first; finance calculates later</small></span></button>
           <button role="tab" aria-selected={activeServiceTab === "HISTORY"} className={activeServiceTab === "HISTORY" ? "active" : ""} type="button" onClick={() => setActiveServiceTab("HISTORY")}><History size={18} /><span><strong>History</strong><small>Search all recorded work</small></span></button>
         </section>
@@ -1102,7 +1050,7 @@ export function WarehouseControls({
                   <label>Client<select required value={rentClientId} onChange={(event) => { setRentClientId(event.target.value); setRentLotId(""); }}><option value="" disabled>Select client</option>{clients.map((item) => <option key={item.id} value={item.id}>{item.code} - {item.legal_name}</option>)}</select></label>
                   <label>Coffee lot<select required value={rentLotId} disabled={!rentClientId} onChange={(event) => setRentLotId(event.target.value)}><option value="">{rentClientId ? "Select an unrecorded active lot" : "Select client first"}</option>{rentLots.map((item) => <option key={item.id} value={item.id}>{item.lot_number} - {Number(item.bag_count).toLocaleString()} bags</option>)}</select></label>
                   <label>Charge start date<input type="date" required max={new Date().toISOString().slice(0, 10)} value={rentStartOn} onChange={(event) => setRentStartOn(event.target.value)} /></label>
-                  <label>Storage category<select value={rentCategory} onChange={(event) => setRentCategory(event.target.value)}><option value="NO_PROCESSING">Stored without processing</option><option value="WAITING_PROCESSING">Waiting for processing</option><option value="PROCESSED_EXPORT">Processed export</option><option value="GRADE_IMPROVEMENT">Grade improvement</option><option value="REJECT">Reject coffee</option><option value="EMPTY_BAGS">Empty bags</option></select></label>
+                  <label>Storage category<select value={rentCategory} onChange={(event) => setRentCategory(event.target.value)}><option value="NO_PROCESSING">Stored without processing</option><option value="WAITING_PROCESSING">Waiting for processing</option><option value="PROCESSED_EXPORT">Processed export</option><option value="GRADE_IMPROVEMENT">Grade improvement</option><option value="REJECT">Reject coffee</option></select></label>
                   <label>Evidence reference<input value={rentEvidenceReference} onChange={(event) => setRentEvidenceReference(event.target.value)} placeholder="Storage instruction or client request" /></label>
                   <label className="wide">Note<textarea rows={2} value={rentNote} onChange={(event) => setRentNote(event.target.value)} placeholder="Optional operational note" /></label>
                 </div>
@@ -1112,50 +1060,10 @@ export function WarehouseControls({
             </div>
           </section>
         )}
-        {activeServiceTab === "SERVICES" && (
-        <section className="service-recording-section focused-service-panel">
-          <div className="section-title-row"><div><h2>Record processing or another service</h2><p className="form-note">Use this only after the work happened. Completing a processing order never charges the client by itself.</p></div><Status value="MANUAL ONLY" /></div>
-          <div className="service-focused-form">
-            <form className="control-form" onSubmit={addManualService}>
-              <header><Archive size={19} /><div><h2>New manual service</h2><p>The rate comes from the independently verified catalog. Staff record only the completed quantity and evidence.</p></div></header>
-              <div className="control-fields">
-                <label>Service date<input type="date" required max={new Date().toISOString().slice(0, 10)} value={manualServiceDate} onChange={(event) => { setManualServiceDate(event.target.value); setManualRateId(""); }} /></label>
-                <label>Client<select required value={manualClientId} onChange={(event) => { setManualClientId(event.target.value); setManualOrderId(""); }}><option value="" disabled>Select client</option>{clients.map((item) => <option key={item.id} value={item.id}>{item.code} - {item.legal_name}</option>)}</select></label>
-                <label>Service type<select value={manualServiceCode} onChange={(event) => { setManualServiceCode(event.target.value); setManualRateId(""); if (!["PROCESSING", "HULLING", "CLEANING"].includes(event.target.value)) setManualOrderId(""); }}><option value="PROCESSING">Processing</option><option value="HULLING">Hulling</option><option value="CLEANING">Cleaning</option><option value="TRANSPORT">Transport / handling</option><option value="OTHER">Other service</option></select></label>
-                <label>Completed processing order<select required={manualNeedsProcessingOrder} value={manualOrderId} disabled={!manualClientId || !manualNeedsProcessingOrder} onChange={(event) => setManualOrderId(event.target.value)}><option value="">{manualNeedsProcessingOrder ? "Select completed order" : "Not required"}</option>{manualOrders.map((item) => <option key={item.id} value={item.id}>{item.order_number}</option>)}</select></label>
-                <label className="wide">What work was completed?<input required minLength={3} maxLength={240} value={manualDescription} onChange={(event) => setManualDescription(event.target.value)} placeholder="Example: Hulling completed for client processing order" /></label>
-                <label>Quantity<input type="number" required min="0.001" step="0.001" value={manualQuantity} onChange={(event) => setManualQuantity(Number(event.target.value))} /></label>
-                <label>Approved catalog rate<select required value={manualRateId} onChange={(event) => { const rate = manualRates.find((item) => item.id === event.target.value); setManualRateId(event.target.value); setManualUnit(rate?.unit_label ?? ""); setManualUnitPrice(Number(rate?.unit_price ?? 0)); }}><option value="">{manualRates.length ? "Select verified rate" : "No verified rate configured"}</option>{manualRates.map((rate) => <option key={rate.id} value={rate.id}>{rate.description} · ETB {Number(rate.unit_price).toLocaleString()} / {rate.unit_label}</option>)}</select></label>
-                <label>Unit<input value={manualUnit} readOnly aria-readonly="true" placeholder="From approved rate" /></label>
-                <label>Approved rate per unit (ETB)<input type="number" value={manualUnitPrice} readOnly aria-readonly="true" /></label>
-                <label>Independent approver<select required value={manualApproverId} onChange={(event) => setManualApproverId(event.target.value)}><option value="" disabled>Select approver</option>{approvers.map((item) => <option key={item.id} value={item.id}>{item.full_name}</option>)}</select></label>
-                <label>Evidence reference<input value={manualEvidenceReference} onChange={(event) => setManualEvidenceReference(event.target.value)} placeholder="Job card, voucher, or worksheet" /></label>
-                <label className="wide">Note<textarea rows={2} value={manualNote} onChange={(event) => setManualNote(event.target.value)} /></label>
-              </div>
-              <div className="labour-charge-preview"><div><span>Quantity</span><strong>{manualQuantity.toLocaleString()} {manualUnit}</strong></div><span>×</span><div><span>Approved rate</span><strong>ETB {manualUnitPrice.toLocaleString()}</strong></div><span>=</span><div><span>Unbilled amount</span><strong>ETB {(manualQuantity * manualUnitPrice).toLocaleString()}</strong></div></div>
-              <button className="primary-button" type="submit" disabled={manualBusy || !manualClientId || !manualApproverId || !selectedManualRate || (manualNeedsProcessingOrder && !manualOrderId)}><Plus size={16} />{manualBusy ? "Recording..." : "Record manual service"}</button>
-            </form>
-          </div>
-        </section>
-        )}
+        {activeServiceTab === "SERVICES" && <ServiceJobs />}
         {activeServiceTab === "LABOUR" && (
         <>
-        <div className="tariff-warning">
-          <AlertTriangle size={18} />
-          <div>
-            <strong>
-              Configurable demo addition: ETB {labourAddition.toLocaleString()}
-            </strong>
-            <p>
-              This is the current demo default, not a confirmed production
-              markup. New records copy it so historical charges remain stable.
-            </p>
-          </div>
-        </div>
-        <section className="grn-summary labour-flow-summary">
-          <article><UsersRound size={18} /><span>1. Hayked cost<strong>Internal record</strong><small>This is a cost record, not proof that a worker was paid.</small></span></article>
-          <article><Banknote size={18} /><span>2. Client charge<strong>Unbilled service</strong><small>Finance reviews it before adding it to an invoice.</small></span></article>
-        </section>
+        <p>Record the work once and submit for independent approval. Finance records worker payments separately and invoices the approved client charge.</p>
         <div className="service-focused-form">
           <form className="control-form" onSubmit={addLabour}>
             <header>
@@ -1163,8 +1071,7 @@ export function WarehouseControls({
               <div>
                 <h2>Record labour activity</h2>
                 <p>
-                  Creates an internal cost record and one unbilled client
-                  service event.
+                  Records the work for independent approval before a client charge becomes available.
                 </p>
               </div>
             </header>
@@ -1291,31 +1198,13 @@ export function WarehouseControls({
                 />
               </label>
             </div>
-            <div className="labour-charge-preview">
-              <div>
-                <span>Hayked cost record</span>
-                <strong>ETB {labourInternal.toLocaleString()}</strong>
-              </div>
-              <span>+</span>
-              <div>
-                <span>Configured addition</span>
-                <strong>ETB {labourAddition.toLocaleString()}</strong>
-              </div>
-              <span>=</span>
-              <div>
-                <span>Client charge to review</span>
-                <strong>
-                  ETB {labourCharge.clientChargeEtb.toLocaleString()}
-                </strong>
-              </div>
-            </div>
             <button
               className="primary-button"
               type="submit"
-              disabled={!labourClientId || !labourCharge.valid}
+              disabled={!labourClientId || !labourSetting || !labourCharge.valid}
             >
               <Plus size={16} />
-              Record labour and service event
+              Submit labor for approval
             </button>
           </form>
         </div>
@@ -1328,7 +1217,7 @@ export function WarehouseControls({
                 <h2>Recorded work history</h2>
                 <p>Search labour, completed services, and warehouse-rent instructions in one place.</p>
               </div>
-              <span>{filteredServiceHistory.length.toLocaleString()} record(s) · 10 per page</span>
+              <span>{filteredServiceHistory.length.toLocaleString()} record(s) · 10 per page</span><ExcelExportButton report={{title:"Labour and service history",filters:`${historyQuery} · ${historyType} · ${historyFrom} through ${historyTo}`,rows:filteredServiceHistory.map(row=>({Reference:row.reference,Date:row.date,Type:row.type,Client:row.client,Description:row.summary,"Internal cost ETB":row.internalAmount,"Client charge ETB":row.clientAmount,Status:row.status}))}} />
             </header>
             <section className="filter-toolbar service-history-filters" aria-label="Service history filters">
               <label className="filter-search">

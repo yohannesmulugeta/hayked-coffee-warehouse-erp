@@ -127,7 +127,7 @@ test("daily work has direct, plain-language actions and complete finance evidenc
   assert.match(finance, /Transaction \/ receipt reference/);
   assert.match(finance, /Payer name/);
   assert.match(finance, /Full client account/);
-  assert.match(finance, /database rate record/i);
+  assert.match(finance, /BillingPriceVersions/);
 });
 
 test("client readiness can be completed later and receipt self-approval is explained before action", async () => {
@@ -172,7 +172,7 @@ test("client agreements, representatives and stock movements open controlled rec
   assert.match(core, /Agreement time filters/);
   assert.match(core, /Time left/);
   assert.match(core, /EditAgreementModal/);
-  assert.match(core, /EditRepresentativeModal/);
+  assert.match(core, /AgreementRepresentativeForm/);
   assert.match(core, /Open processing record/);
   assert.match(core, /movement-record-row/);
   assert.match(data, /reference_type,reference_id/);
@@ -183,14 +183,14 @@ test("client agreements, representatives and stock movements open controlled rec
 test("manual services never arise automatically from processing completion", async () => {
   const [migration, services, finance] = await Promise.all([
     readFile(new URL("../supabase/migrations/20260830050652_simplify_service_navigation_and_controls.sql", import.meta.url), "utf8"),
-    readFile(new URL("../app/warehouse-controls.tsx", import.meta.url), "utf8"),
+    readFile(new URL("../app/service-jobs.tsx", import.meta.url), "utf8"),
     readFile(new URL("../app/finance-operations.tsx", import.meta.url), "utf8"),
   ]);
   assert.match(migration, /post_manual_service_record/);
   assert.match(migration, /'automatic', false/);
   assert.doesNotMatch(migration, /trigger[\s\S]{0,120}processing_orders/i);
-  assert.match(services, /Completing a processing order never charges the client by itself/);
-  assert.match(services, /Record manual service/);
+  assert.match(services, /No charge is created without the verified agreement rate/);
+  assert.match(services, /Submit completion for approval/);
   assert.match(finance, /Add to invoice preparation/);
   assert.match(finance, /This is work awaiting invoice preparation, not a payment/);
 });

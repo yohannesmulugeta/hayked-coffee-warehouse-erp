@@ -1,4 +1,8 @@
 "use client";
+import { ExcelExportButton } from "./excel-export-button";
+
+import Link from "next/link";
+import { operationUrl } from "@/lib/operation-records";
 
 import {
   AlertTriangle,
@@ -19,7 +23,7 @@ import {
   ThumbsUp,
   X,
 } from "lucide-react";
-import { FormEvent, useEffect, useMemo, useState } from "react";
+import { FormEvent, useEffect, useMemo, useRef, useState } from "react";
 import {
   evaluateOutputCompletion,
   validateProcessingRequest,
@@ -32,20 +36,21 @@ import {
   type ProcessingRequestLine,
 } from "./processing-workflow";
 import {
-  approveProcessingRequest,
-  completeProcessingOrder,
   createProcessingRequest,
   listEligibleProcessingLots,
   loadProcessingData,
   queueApprovedProcessingRequest,
-  rejectProcessingRequest,
   saveEcxCheck,
-  startProcessingOrder,
   submitProcessingRequest,
   type EcxCheckRow,
   type ProcessingData,
   type EligibleProcessingLot,
 } from "@/lib/erp-data";
+import { cancelQueuedProcessingOrder, submitQuantityCheck } from "@/lib/quantity-checks";
+import { QuantityCheckPanel } from "./quantity-check-panel";
+import { allowanceBasis, calculateInputAllowance, buildReconciliationLines } from "./production-rules";
+import { RejectStockSummary } from "./reject-stock-summary";
+import { SpecialJobs } from "./special-jobs";
 import type { ProcessingStateFilter } from "./ux-rules";
 import { canPerformProcessingAction, normalizeAppRole } from "./role-permissions";
 import {
@@ -62,7 +67,8 @@ type Tab =
   | "Intake"
   | "Completion"
   | "Output Lots"
-  | "Exceptions";
+  | "Exceptions"
+  | "Special Jobs";
 type QueueItem = {
   databaseId: string;
   id: string;
@@ -102,9 +108,6 @@ const certifications: ProcessingCertification[] = [
 const outputCategories: { value: ProcessingOutputCategory; label: string }[] = [
   { value: "ACCEPTED_CLIENT_COFFEE", label: "Accepted client coffee" },
   { value: "CLIENT_REJECT", label: "Client reject" },
-  { value: "HAYKED_BYPRODUCT", label: "Hayked byproduct" },
-  { value: "REWORK", label: "Rework" },
-  { value: "PROCESS_LOSS", label: "Process loss" },
 ];
 let rowKey = 1;
 const newOutputLine = (
@@ -150,12 +153,14 @@ function Empty({ title, text }: { title: string; text: string }) {
 
 function AddInputLotDialog({
   clientId,
+  rejectOnly = false,
   selectedLotIds,
   initialLine,
   onSave,
   onClose,
 }: {
   clientId: string;
+  rejectOnly?: boolean;
   selectedLotIds: string[];
   initialLine?: RequestLineDraft;
   onSave: (
@@ -166,7 +171,7 @@ function AddInputLotDialog({
   onClose: () => void;
 }) {
   const [sourceType, setSourceType] = useState<SourceType | null>(
-    initialLine?.lot.source_type ?? null,
+    rejectOnly ? "REJECT" : initialLine?.lot.source_type ?? null,
   );
   const [search, setSearch] = useState("");
   const [lots, setLots] = useState<EligibleProcessingLot[]>([]);
@@ -269,7 +274,7 @@ function AddInputLotDialog({
           <section className="source-type-step">
             <h3>1. Select source type</h3>
             <div className="source-type-options">
-              {(["ARRIVAL", "REJECT", "PROCESSED"] as SourceType[]).map(
+              {(rejectOnly ? ["REJECT"] as SourceType[] : ["ARRIVAL", "REJECT", "PROCESSED"] as SourceType[]).map(
                 (type) => (
                   <button
                     key={type}
@@ -313,7 +318,7 @@ function AddInputLotDialog({
             <section className="candidate-lots" aria-busy={loading}>
               <h3>2. Select eligible {sourceTypeLabels[sourceType]} lot</h3>
               {loading && (
-                <p className="muted">Loading recent eligible lots…</p>
+                <p className="muted">Loading recent eligible lotsâ€¦</p>
               )}
               {!loading &&
                 lots.map((lot) => {
@@ -343,7 +348,7 @@ function AddInputLotDialog({
                           {lot.source_document ?? "No source number"}
                         </strong>
                         <small>
-                          {lot.origin ?? "Origin not recorded"} · {lot.grade}
+                          {lot.origin ?? "Origin not recorded"} Â· {lot.grade}
                         </small>
                       </span>
                       {duplicate && <em>Already added</em>}
@@ -362,12 +367,12 @@ function AddInputLotDialog({
                 <div className="selected-lot-summary">
                   <strong>{selectedLot.lot_number}</strong>
                   <span>
-                    {sourceTypeLabels[selectedLot.source_type]} ·{" "}
+                    {sourceTypeLabels[selectedLot.source_type]} Â·{" "}
                     {selectedLot.source_document ?? "No source number"}
                   </span>
                   <span>
-                    Physical {selectedLot.quantity_kg.toLocaleString()} kg ·
-                    Reserved {selectedLot.reserved_kg.toLocaleString()} kg ·
+                    Physical {selectedLot.quantity_kg.toLocaleString()} kg Â·
+                    Reserved {selectedLot.reserved_kg.toLocaleString()} kg Â·
                     Available {selectedLot.available_kg.toLocaleString()} kg
                   </span>
                 </div>
@@ -468,7 +473,7 @@ function ProcessingOrderDetail({
             <span className="demo-label">TRACEABLE PROCESSING</span>
             <h2 id="processing-order-detail-title">{order.order_number}</h2>
             <p>
-              {client?.legal_name ?? "Unknown client"} ·{" "}
+              {client?.legal_name ?? "Unknown client"} Â·{" "}
               {order.status.replaceAll("_", " ")}
             </p>
           </div>
@@ -713,7 +718,7 @@ function ProcessingRequestDetail({
       open
       eyebrow="PROCESSING REQUEST"
       title={request.requestNumber ?? request.id}
-      subtitle={`${request.client} · Paper note ${request.noteNumber}`}
+      subtitle={request.noteNumber ? `${request.client} · Paper note ${request.noteNumber}` : request.client}
       status={<Status value={request.status} />}
       onClose={onClose}
     >
@@ -843,10 +848,11 @@ function ProcessingRequestDetail({
 
 export function ProcessingOperations({
   initialState = "All",
+  focusId,
   role = "viewer",
-  userId = "",
 }: {
   initialState?: ProcessingStateFilter;
+  focusId?: string;
   role?: string;
   userId?: string;
 }) {
@@ -856,18 +862,25 @@ export function ProcessingOperations({
   const [data, setData] = useState<ProcessingData | null>(null);
   const [requestFormOpen, setRequestFormOpen] = useState(false);
   const [requestError, setRequestError] = useState("");
+  const [requestSaving, setRequestSaving] = useState(false);
   const [selectedClientId, setSelectedClientId] = useState("");
   const [processingPurpose, setProcessingPurpose] =
     useState("Export preparation");
+  const [expectedProduct, setExpectedProduct] = useState("Export coffee");
   const [requestLines, setRequestLines] = useState<RequestLineDraft[]>([]);
   const [inputPickerOpen, setInputPickerOpen] = useState(false);
   const [editingInputKey, setEditingInputKey] = useState<number | null>(null);
   const [selectedOrderId, setSelectedOrderId] = useState("");
   const [detailOrderId, setDetailOrderId] = useState("");
+  const appliedFocusId = useRef("");
   const [requestDetailId, setRequestDetailId] = useState("");
   const [outputLines, setOutputLines] = useState<ProcessingOutputLine[]>([]);
   const [exceptionApproved, setExceptionApproved] = useState(false);
   const [evidencePath, setEvidencePath] = useState("");
+  const [rejectSection, setRejectSection] = useState("");
+  const [weightDifferenceReason, setWeightDifferenceReason] = useState("");
+  const [checkRevision, setCheckRevision] = useState(0);
+  const [cancelReason, setCancelReason] = useState("");
   const [message, setMessage] = useState("");
   const [databaseError, setDatabaseError] = useState("");
   const canCreate = canPerformProcessingAction(role, "create");
@@ -945,7 +958,7 @@ export function ProcessingOperations({
         note: blocked
           ? "Processing reservations need review"
           : request
-            ? `${inputs.length} source lot(s) · ${request.preparationType}`
+            ? `${inputs.length} source lot(s) Â· ${request.preparationType}`
             : "Approved processing order",
       };
     });
@@ -981,11 +994,18 @@ export function ProcessingOperations({
   const selectedOrder =
     orders.find((item) => item.databaseId === selectedOrderId) ??
     activeOrders[0];
+  const selectedInputs = (data?.orderInputs ?? []).filter(input => input.order_id === selectedOrder?.databaseId);
+  const inputAllowance = calculateInputAllowance(selectedInputs.map(input => {
+    const lot = lotById.get(input.lot_id);
+    return { lot: lot?.lot_number ?? input.lot_id, kg: Number(input.input_kg), basis: input.allowance_basis ?? allowanceBasis(lot?.lot_category, lot?.coffee_type ?? ""), rate: input.allowance_percent == null ? undefined : Number(input.allowance_percent) };
+  }));
+  const reconciliation = buildReconciliationLines(selectedOrder?.inputKg ?? 0, outputLines, rejectSection, evidencePath, weightDifferenceReason, newOutputLine("PROCESS_LOSS"));
   const completion = evaluateOutputCompletion(
     selectedOrder?.inputKg ?? 0,
     selectedOrder?.coffeeType ?? "Washed",
-    outputLines,
+    reconciliation.lines,
     exceptionApproved,
+    inputAllowance.allowedKg,
   );
 
   async function reload() {
@@ -1006,6 +1026,21 @@ export function ProcessingOperations({
     // eslint-disable-next-line react-hooks/set-state-in-effect
     void reload();
   }, []);
+  useEffect(() => {
+    if (!focusId || !data || appliedFocusId.current === focusId) return;
+    appliedFocusId.current = focusId;
+    const order = data.orders.find((item) => item.id === focusId);
+    if (order) {
+      // eslint-disable-next-line react-hooks/set-state-in-effect -- restore a direct record link after data loads
+      setTab(order.status === "IN_PROCESS" || order.status === "POSTED" ? "Active Orders" : "Queue");
+      setDetailOrderId(order.id);
+    } else if (data.requests.some((item) => item.id === focusId)) {
+      setTab("Requests");
+      setRequestDetailId(focusId);
+    } else {
+      setTab("Special Jobs");
+    }
+  }, [data, focusId]);
   useEffect(() => {
     // eslint-disable-next-line react-hooks/set-state-in-effect
     setStateFilter(initialState);
@@ -1038,6 +1073,7 @@ export function ProcessingOperations({
 
   async function createRequest(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (requestSaving) return;
     setRequestError("");
     const form = new FormData(event.currentTarget);
     if (!selectedClient) {
@@ -1077,6 +1113,10 @@ export function ProcessingOperations({
       coffeeType: lines[0]?.coffeeType ?? "Washed",
       preparationType: lines[0]?.preparationType ?? "",
       grade: lines[0]?.grade ?? "-",
+      product: String(form.get("product") ?? ""),
+      expectedKg: Number(form.get("expectedKg")),
+      expectedCoffeeType: String(form.get("expectedCoffeeType") ?? ""),
+      expectedGrade: String(form.get("expectedGrade") ?? ""),
       requestedBags: lines.reduce((sum, line) => sum + line.requestedBags, 0),
       requestedKg: lines.reduce((sum, line) => sum + line.requestedKg, 0),
       certifications: selectedCertifications,
@@ -1089,27 +1129,30 @@ export function ProcessingOperations({
       status: "DRAFT",
     };
     const validation = validateProcessingRequest(request);
-    const lineValidation = validateProcessingRequestLines(lines);
+    const lineValidation = validateProcessingRequestLines(lines, request.product);
     if (!validation.valid || !lineValidation.valid) {
       setRequestError(validation.errors[0] ?? lineValidation.errors[0]);
       return;
     }
+    setRequestSaving(true);
     try {
       const requestNumber = await createProcessingRequest(request, lines);
-      await reload();
       setRequestFormOpen(false);
       setSelectedClientId("");
       setRequestLines([]);
       setStateFilter("Waiting Approval");
       setMessage(
-        `${requestNumber} submitted for approval with ${lines.length} traceable input lot${lines.length === 1 ? "" : "s"}.`,
+        `${requestNumber} saved as draft with ${lines.length} traceable input lot${lines.length === 1 ? "" : "s"}.`,
       );
+      await reload();
     } catch (error) {
       setRequestError(
         error instanceof Error
           ? error.message
           : "Processing request could not be saved.",
       );
+    } finally {
+      setRequestSaving(false);
     }
   }
 
@@ -1141,25 +1184,6 @@ export function ProcessingOperations({
     }
   }
 
-  async function decideRequest(
-    request: ProcessingRequest,
-    decision: "APPROVED" | "REJECTED",
-  ) {
-    if (decision === "APPROVED") {
-      await approveProcessingRequest(request.id);
-    } else {
-      await rejectProcessingRequest(request.id);
-    }
-    await reload();
-    setRequestDetailId("");
-    setStateFilter(decision === "APPROVED" ? "Ready to Start" : "Rejected");
-    setMessage(
-      decision === "APPROVED"
-        ? `${request.requestNumber} approved and ready to start.`
-        : `${request.requestNumber} rejected.`,
-    );
-  }
-
   function openIntake(item: QueueItem) {
     setSelectedOrderId(item.databaseId);
     setTab("Intake");
@@ -1171,10 +1195,10 @@ export function ProcessingOperations({
     if (!item) return;
     const form = new FormData(event.currentTarget);
     try {
-      await startProcessingOrder(item.databaseId, {
+      const intake = {
         intakeAt: new Date(String(form.get("intakeAt"))).toISOString(),
-        inputBags: item.inputBags,
-        inputKg: item.inputKg,
+        inputBags: Number(form.get("measuredBags")),
+        inputKg: Number(form.get("measuredKg")),
         scaleReference: String(form.get("scaleReference")),
         warehouseIssueReference: String(form.get("warehouseIssueReference")),
         machineLine: String(form.get("machineLine")),
@@ -1183,11 +1207,16 @@ export function ProcessingOperations({
         clientMonitorName: String(form.get("clientMonitorName") ?? ""),
         intakeCondition: String(form.get("intakeCondition")),
         evidencePath: String(form.get("evidencePath") ?? ""),
+      };
+      await submitQuantityCheck({
+        stage: "PROCESSING_INTAKE", referenceId: item.databaseId,
+        measuredKg: intake.inputKg, measuredBags: intake.inputBags,
+        evidenceReference: intake.evidencePath,
+        differenceReason: String(form.get("differenceReason") ?? ""),
+        payload: intake,
       });
-      await reload();
-      setMessage(`${item.id} intake posted and source stock issued once.`);
-      setTab("Requests");
-      setStateFilter("In Progress");
+      setCheckRevision((value) => value + 1);
+      setMessage(`${item.id} measured intake sent for independent verification. Stock has not moved yet.`);
     } catch (error) {
       setMessage(
         error instanceof Error ? error.message : "Intake submission failed.",
@@ -1195,38 +1224,35 @@ export function ProcessingOperations({
     }
   }
 
+  async function cancelIntakeOrder() {
+    const item = queue.find((entry) => entry.databaseId === selectedOrderId);
+    if (!item || cancelReason.trim().length < 5) return;
+    try {
+      await cancelQueuedProcessingOrder(item.databaseId, cancelReason);
+      await reload();
+      setCancelReason("");
+      setMessage(`${item.id} cancelled and its reservation released. Resolve the physical stock difference before making a new request.`);
+      setTab("Requests");
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : "Order cancellation failed.");
+    }
+  }
+
   function openCompletion(item: Order) {
     setSelectedOrderId(item.databaseId);
-    const washed = item.coffeeType === "Washed";
+    const savedOrder = data?.orders.find(order => order.id === item.databaseId);
+    const expected = requests.find(request => request.id === savedOrder?.request_id);
     setOutputLines([
       {
-        ...newOutputLine(
-          "ACCEPTED_CLIENT_COFFEE",
-          item.inputKg * (washed ? 0.775 : 0.975),
-        ),
-        coffeeType: washed ? "WASHED" : "UNWASHED_UG",
-        grade: item.grade,
-        preparation: "Export preparation",
-        warehouseSection: "Processed stock",
-      },
-      ...(washed
-        ? [
-            {
-              ...newOutputLine("HAYKED_BYPRODUCT", item.inputKg * 0.2),
-              coffeeType: "WASHED" as const,
-              grade: "Byproduct",
-              preparation: "Parchment",
-              warehouseSection: "Byproduct store",
-            },
-          ]
-        : []),
-      {
-        ...newOutputLine("PROCESS_LOSS", item.inputKg * 0.025),
-        coffeeType: washed ? "WASHED" : "UNWASHED_UG",
-        reason: "Processing difference",
+        ...newOutputLine("ACCEPTED_CLIENT_COFFEE"),
+        coffeeType: item.coffeeType === "Washed" ? "WASHED" : "UNWASHED_UG",
+        grade: expected?.expectedGrade ?? item.grade,
+        preparation: expected?.product ?? "Export preparation",
       },
     ]);
     setExceptionApproved(false);
+    setRejectSection("");
+    setWeightDifferenceReason("");
     setEvidencePath("");
     setTab("Completion");
   }
@@ -1248,28 +1274,25 @@ export function ProcessingOperations({
       setMessage(completion.errors[0] ?? "Select an active processing order.");
       return;
     }
-    if (
-      (completion.aboveAllowance ||
-        (selectedOrder.coffeeType === "Unwashed / UG" &&
-          completion.totals.HAYKED_BYPRODUCT > 0)) &&
-      !evidencePath.trim()
-    ) {
-      setMessage("Approved exceptions require an evidence reference.");
+    if (!evidencePath.trim()) {
+      setMessage("Enter the output weighing evidence reference.");
       return;
     }
     try {
-      await completeProcessingOrder(
-        selectedOrder.databaseId,
-        outputLines,
-        exceptionApproved,
-        evidencePath,
-      );
-      await reload();
+      const physical = reconciliation.lines.filter((line) => line.category !== "PROCESS_LOSS");
+      const lossReason = reconciliation.lines.filter((line) => line.category === "PROCESS_LOSS")
+        .map((line) => line.reason.trim()).filter(Boolean).join("; ");
+      await submitQuantityCheck({
+        stage: "PROCESSING_OUTPUT", referenceId: selectedOrder.databaseId,
+        measuredKg: physical.reduce((sum, line) => sum + line.quantityKg, 0),
+        measuredBags: physical.reduce((sum, line) => sum + line.bagCount, 0),
+        evidenceReference: evidencePath, differenceReason: lossReason,
+        payload: { lines: reconciliation.lines, lossReason, exceptionApproved },
+      });
+      setCheckRevision((value) => value + 1);
       setMessage(
-        `${selectedOrder.id} completed and locked with ${outputLines.length} traceable outputs.`,
+        `${selectedOrder.id} output measurements sent for independent approval. Stock has not been created yet.`,
       );
-      setTab("Requests");
-      setStateFilter("Completed");
     } catch (error) {
       setMessage(
         error instanceof Error
@@ -1403,11 +1426,11 @@ export function ProcessingOperations({
         <div className="processing-heading-actions">
           <div className="allowance-key">
             <span>
-              Washed<strong>22.5%</strong>
+              Washed / processed<strong>2.5%</strong>
             </span>
             <span>
-              Unwashed / UG<strong>2.5%</strong>
-            </span>
+              Unprocessed<strong>21%</strong>
+            </span><span>Reject<strong>8%</strong></span>
           </div>
           {canCreate && (
             <button
@@ -1418,6 +1441,7 @@ export function ProcessingOperations({
                 setSelectedClientId("");
                 setRequestLines([]);
                 setProcessingPurpose("Export preparation");
+                setExpectedProduct("Export coffee");
                 setRequestFormOpen(true);
               }}
             >
@@ -1540,10 +1564,11 @@ export function ProcessingOperations({
               >
                 Exceptions
               </button>
+              <button className="secondary-button" type="button" onClick={() => setTab("Special Jobs")}>Rebag / blend</button>
             </div>
           </section>
           <section className="record-panel">
-            <div className="record-table processing-workflow-cols">
+            <ExcelExportButton report={{title:"Processing register",filters:stateFilter,rows:visibleWorkflowRows.map(row=>({Reference:row.reference ?? "",Client:row.client,"Input lots":row.inputs,"Input kg":row.quantityKg,Status:row.statusLabel}))}} /><div className="record-table processing-workflow-cols">
               <div className="table-head">
                 <span>Order / Request</span>
                 <span>Client</span>
@@ -1569,7 +1594,7 @@ export function ProcessingOperations({
                       >
                         {item.reference}
                       </button>
-                      {item.request && (
+                      {item.request?.noteNumber && (
                         <small>Paper note {item.request.noteNumber}</small>
                       )}
                     </span>
@@ -1582,6 +1607,7 @@ export function ProcessingOperations({
                       <Status value={item.statusLabel} />
                     </span>
                     <span className="request-actions">
+                      {item.order?.databaseId && <Link className="secondary-button" href={`${operationUrl("PROCESSING_ORDER", item.order.databaseId)}?document=${item.order.status === "COMPLETED" ? "completion" : "intake"}`} onClick={event => event.stopPropagation()}>Documents / Print PDF</Link>}
                       {item.request?.status === "DRAFT" && canCreate && (
                         <button
                           className="workflow-primary-action"
@@ -1602,7 +1628,7 @@ export function ProcessingOperations({
                             type="button"
                             onClick={(event) => {
                               event.stopPropagation();
-                              setRequestDetailId(item.request!.id);
+                              window.location.assign(operationUrl("PROCESSING_REQUEST", item.request!.id));
                             }}
                           >
                             Review Request <ArrowRight size={13} />
@@ -1629,7 +1655,7 @@ export function ProcessingOperations({
                           type="button"
                           onClick={(event) => {
                             event.stopPropagation();
-                            setRequestDetailId(item.request!.id);
+                            window.location.assign(operationUrl("PROCESSING_REQUEST", item.request!.id));
                           }}
                         >
                           View Summary
@@ -1724,8 +1750,8 @@ export function ProcessingOperations({
               <h3>Request header</h3>
               <div className="form-grid compact request-form-grid">
                 <label>
-                  Paper note number
-                  <input name="noteNumber" placeholder="00240" required />
+                  Paper note number (optional)
+                  <input name="noteNumber" placeholder="00240" />
                 </label>
                 <label>
                   Request date
@@ -1873,6 +1899,16 @@ export function ProcessingOperations({
               </button>
             </section>
             <section className="form-section">
+              <h3>Expected production</h3>
+              <div className="form-grid compact">
+                <label>Product<input name="product" required value={expectedProduct} onChange={event => { setExpectedProduct(event.target.value); if (event.target.value.trim().toLowerCase() === "sabia") setRequestLines(current => current.filter(line => line.lot.source_type === "REJECT")); }} list="processing-products" /><datalist id="processing-products"><option value="Export coffee" /><option value="Sabia" /><option value="Local coffee" /></datalist></label>
+                <label>Expected coffee produced (kg)<input name="expectedKg" type="number" min="0.001" step="0.001" max={requestLines.reduce((sum, line) => sum + line.requestedKg, 0) || undefined} required /></label>
+                <label>Expected coffee type<input name="expectedCoffeeType" required placeholder="e.g. Washed Guji" /></label>
+                <label>Expected grade<input name="expectedGrade" required placeholder="e.g. Grade 2" /></label>
+              </div>
+              <p className="form-note">Expected production is the requested result. Actual quantities are recorded at completion.</p>
+            </section>
+            <section className="form-section">
               <h3>Certification</h3>
               <div className="certification-grid">
                 {certifications.map((certification) => (
@@ -1963,10 +1999,10 @@ export function ProcessingOperations({
               <button
                 className="primary-button"
                 type="submit"
-                disabled={!selectedClientId || requestLines.length === 0}
+                disabled={requestSaving || !selectedClientId || requestLines.length === 0}
               >
                 <FileCheck2 size={16} />
-                Submit for Approval
+                {requestSaving ? "Submitting..." : "Submit for Approval"}
               </button>
             </footer>
           </form>
@@ -1975,6 +2011,7 @@ export function ProcessingOperations({
       {inputPickerOpen && selectedClientId && (
         <AddInputLotDialog
           clientId={selectedClientId}
+          rejectOnly={expectedProduct.trim().toLowerCase() === "sabia"}
           selectedLotIds={requestLines
             .filter((line) => line.key !== editingInputKey)
             .map((line) => line.lot.lot_id)}
@@ -2058,6 +2095,7 @@ export function ProcessingOperations({
 
       {tab === "Intake" &&
         (currentQueueItem ? (
+          <>
           <form className="operation-form" onSubmit={submitIntake}>
             <header>
               <div>
@@ -2080,6 +2118,8 @@ export function ProcessingOperations({
               </select>
             </header>
             <div className="form-grid compact">
+              <label>Actually counted bags<input name="measuredBags" type="number" min="0" required /></label>
+              <label>Actually weighed kg<input name="measuredKg" type="number" min="0" step="0.001" required /></label>
               <label>
                 Intake date and time
                 <input
@@ -2130,8 +2170,10 @@ export function ProcessingOperations({
                 <input
                   name="evidencePath"
                   placeholder="Scale ticket or document reference"
+                  required
                 />
               </label>
+              <label className="wide">Difference explanation<textarea name="differenceReason" placeholder="Required if measured intake differs from the queued order" /></label>
               <label>
                 Client monitor name
                 <input name="clientMonitorName" />
@@ -2144,10 +2186,13 @@ export function ProcessingOperations({
             <footer>
               <button className="primary-button" type="submit">
                 <Scale size={16} />
-                Post intake and issue stock
+                Send measured intake for verification
               </button>
             </footer>
           </form>
+          <QuantityCheckPanel key={`intake-${currentQueueItem.databaseId}`} stage="PROCESSING_INTAKE" referenceId={currentQueueItem.databaseId} expectedKg={currentQueueItem.inputKg} expectedBags={currentQueueItem.inputBags} refreshKey={checkRevision} onChanged={reload} />
+          <section className="record-panel"><h3>Machine handover documents</h3><p>Actual input differences remain on hold for review. Cancellation abandons the order and releases its reservation.</p><Link className="secondary-button" href={`${operationUrl("PROCESSING_ORDER", currentQueueItem.databaseId)}?document=intake`}>Open input handover / Print / Save as PDF</Link><label>Abandon order reason<textarea value={cancelReason} onChange={event => setCancelReason(event.target.value)} minLength={5} /></label><button type="button" className="secondary-button" disabled={cancelReason.trim().length < 5} onClick={() => void cancelIntakeOrder()}>Cancel unstarted order</button></section>
+          </>
         ) : (
           <Empty
             title="No queued order needs intake"
@@ -2212,7 +2257,7 @@ export function ProcessingOperations({
                   <span>
                     {item.inputKg.toLocaleString()} kg
                     <small>
-                      {item.coffeeType} · {item.note}
+                      {item.coffeeType} Â· {item.note}
                     </small>
                   </span>
                   <span>{item.machine}</span>
@@ -2253,6 +2298,7 @@ export function ProcessingOperations({
 
       {tab === "Completion" &&
         (selectedOrder && selectedOrder.status === "IN_PROCESS" ? (
+          <>
           <form className="completion-layout" onSubmit={submitCompletion}>
             <section className="completion-form">
               <header>
@@ -2302,8 +2348,13 @@ export function ProcessingOperations({
                   }
                 >
                   <Plus size={13} />
-                  Add output
+                  Add output / client reject
                 </button>
+              </div>
+              <div className="form-grid compact reconciliation-controls">
+                <label>Reject warehouse section<input value={rejectSection} onChange={event => setRejectSection(event.target.value)} required={outputLines.some(line => line.category === "CLIENT_REJECT")} /></label>
+                <label>Output weighing reference<input value={evidencePath} onChange={event => setEvidencePath(event.target.value)} required /></label>
+                {reconciliation.difference > 0 && <label className="wide">Weight difference explanation<input value={weightDifferenceReason} onChange={event => setWeightDifferenceReason(event.target.value)} required /></label>}
               </div>
               <div className="output-line-editor">
                 {outputLines.map((line, index) => (
@@ -2337,7 +2388,12 @@ export function ProcessingOperations({
                         <Minus size={14} />
                       </button>
                     </div>
-                    <div className="form-grid compact">
+                    {line.category === "CLIENT_REJECT" ? <div className="reject-entry-row">
+                      <label>Category<input value="Client reject" readOnly /></label>
+                      <label>Type<input list="reject-type-options" value={line.rejectType ?? line.grade} required onChange={event => updateOutputLine(index, { rejectType: event.target.value, grade: event.target.value, preparation: "Client reject" })} placeholder="Select or enter reject type" /></label>
+                      <label>Bags<input type="number" min="1" step="1" required value={line.bagCount || ""} onChange={event => updateOutputLine(index, { bagCount: Number(event.target.value) })} /></label>
+                      <label>Kilograms<input type="number" min="0.001" step="0.001" required value={line.quantityKg || ""} onChange={event => updateOutputLine(index, { quantityKg: Number(event.target.value) })} /></label>
+                    </div> : <div className="form-grid compact">
                       <label>
                         Category
                         <select
@@ -2466,9 +2522,10 @@ export function ProcessingOperations({
                           />
                         </label>
                       )}
-                    </div>
+                    </div>}
                   </article>
                 ))}
+                <datalist id="reject-type-options"><option value="Colour sort" /><option value="Gravity" /></datalist>
               </div>
             </section>
             <aside className="reconciliation-panel">
@@ -2494,18 +2551,18 @@ export function ProcessingOperations({
               <div
                 className={`balance-result ${Math.abs(completion.varianceKg) <= 0.01 ? "good" : "bad"}`}
               >
-                <span>Mass-balance variance</span>
-                <strong>{completion.varianceKg.toLocaleString()} kg</strong>
+                <span>Weight difference (calculated)</span>
+                <strong>{reconciliation.difference.toLocaleString()} kg</strong>
               </div>
               <div
                 className={`allowance-result ${completion.aboveAllowance ? "bad" : "good"}`}
               >
                 <span>Applicable allowance</span>
                 <strong>
-                  {completion.actualPercent.toFixed(2)}% /{" "}
-                  {completion.allowedPercent}%
+                  {reconciliation.difference.toLocaleString()} kg / {inputAllowance.allowedKg.toLocaleString()} kg allowed
                 </strong>
               </div>
+              <table className="allowance-breakdown"><thead><tr><th>Input lot</th><th>kg</th><th>Rate</th><th>Allowed kg</th></tr></thead><tbody>{inputAllowance.lines.map(line => <tr key={line.lot}><td>{line.lot}</td><td>{line.kg.toLocaleString()}</td><td>{line.rate}%</td><td>{line.allowedKg.toLocaleString(undefined, { maximumFractionDigits: 3 })}</td></tr>)}</tbody><tfoot><tr><th colSpan={3}>Total allowance</th><td>{inputAllowance.allowedKg.toLocaleString()} kg</td></tr></tfoot></table>
               {(completion.aboveAllowance ||
                 (selectedOrder.coffeeType === "Unwashed / UG" &&
                   completion.totals.HAYKED_BYPRODUCT > 0)) && (
@@ -2546,10 +2603,13 @@ export function ProcessingOperations({
                 disabled={!completion.valid}
               >
                 <ShieldCheck size={17} />
-                Post and lock completion
+                Send measured outputs for approval
               </button>
             </aside>
           </form>
+          <Link className="secondary-button" href={`${operationUrl("PROCESSING_ORDER", selectedOrder.databaseId)}?document=completion`}>Open output handover / Print / Save as PDF</Link>
+          <QuantityCheckPanel key={`output-${selectedOrder.databaseId}`} stage="PROCESSING_OUTPUT" referenceId={selectedOrder.databaseId} expectedKg={selectedOrder.inputKg} expectedBags={selectedOrder.inputBags} refreshKey={checkRevision} onChanged={reload} />
+          </>
         ) : (
           <Empty
             title="No active order is selected"
@@ -2557,8 +2617,11 @@ export function ProcessingOperations({
           />
         ))}
 
+      {tab === "Special Jobs" && <SpecialJobs data={data} focusId={focusId} onChanged={reload} canSubmit={["system_admin", "warehouse_manager", "processing_supervisor"].includes(normalizeAppRole(role))} canApprove={["system_admin", "warehouse_manager"].includes(normalizeAppRole(role))} />}
+
       {tab === "Output Lots" && (
         <section className="record-panel">
+          {data && <RejectStockSummary data={data} />}
           <div className="record-table output-cols">
             <div className="table-head">
               <span>Completion</span>
@@ -2569,7 +2632,7 @@ export function ProcessingOperations({
               <span>Location</span>
             </div>
             {(data?.outputs ?? [])
-              .filter((item) => item.child_lot_id)
+              .filter((item) => item.child_lot_id && item.category !== "CLIENT_REJECT")
               .map((item) => {
                 const linkedOrder = data?.orders.find(
                   (order) => order.id === item.order_id,
@@ -2581,7 +2644,7 @@ export function ProcessingOperations({
                       {linkedOrder?.completion_number ??
                         linkedOrder?.order_number}
                     </span>
-                    <span>{childLot?.lot_number ?? "Pending lot"}</span>
+                    <span>{childLot ? <Link href={operationUrl("LOT", childLot.id, true)}>{childLot.lot_number} · Print tag</Link> : "Pending lot"}</span>
                     <span>
                       {item.category.replaceAll("_", " ")}
                       <small>{item.owner_type}</small>
@@ -2669,17 +2732,9 @@ export function ProcessingOperations({
               check={data.ecxChecks.find(
                 (item) => item.processing_request_id === requestDetailId,
               )}
-              canDecide={
-                canApprove &&
-                (normalizeAppRole(role) === "system_admin" ||
-                  request.createdById !== userId)
-              }
-              decisionBlockedReason={
-                !canApprove
-                  ? "Your role can view this request, but cannot approve it."
-                  : "A second authorized employee must decide this request."
-              }
-              onDecision={(decision) => decideRequest(request, decision)}
+              canDecide={false}
+              decisionBlockedReason="Use the full record in Approval Center to review all evidence and make a decision."
+              onDecision={async () => { window.location.assign(operationUrl("PROCESSING_REQUEST", request.id)); }}
               onSaved={async (nextMessage) => {
                 await reload();
                 setMessage(nextMessage);

@@ -32,8 +32,8 @@ npx supabase db lint --local --level warning
 
 ## Governing Rules
 
-- Washed coffee allowance: 22.5% total, including 20% Hayked-owned byproduct and up to 2.5% genuine process loss.
-- Unwashed/UG allowance: 2.5%.
+- Processing allowances confirmed on 2026-11-30: unprocessed/unwashed inputs 21%, washed or already processed inputs 2.5%, and client reject inputs 8%.
+- Mixed-source allowance is the sum of each input's kilograms multiplied by its rate. Rates are saved on newly queued input lines; existing posted records retain their original values.
 - Storage loss is separate and normally limited to 1.5%.
 - Production tariffs must not be activated until their scanned sources and tax mappings are independently verified.
 

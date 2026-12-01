@@ -1,4 +1,6 @@
 "use client";
+import { reportCell } from "@/lib/excel-export";
+import { ExcelExportButton } from "./excel-export-button";
 
 import {
   ArrowRight,
@@ -25,11 +27,13 @@ import {
   advanceSavedArrearsCase,
   createAdminUser,
   createArrearsCase,
-  decideApproval,
   getBusinessDocumentUrl,
   loadManagementData,
+  loadViewOverrides,
   loadReportTable,
   updateProfile,
+  setViewOverride,
+  type ViewOverride,
   uploadBusinessDocument,
   type ApprovalRow,
   type ArrearsCaseRow,
@@ -39,6 +43,7 @@ import {
   type ReportTable,
   type ReportType,
 } from "@/lib/erp-data";
+import { canAccessView, configurableViews } from "./role-permissions";
 import {
   DetailGrid,
   DetailSection,
@@ -46,6 +51,8 @@ import {
   RecordDetailDrawer,
 } from "./workflow-ui";
 import { daysOverdue } from "./ux-rules";
+import { ApprovalCenter, ReviewPolicySettings } from "./approval-center";
+import { operationUrl } from "@/lib/operation-records";
 
 export const managementViews = [
   "Arrears Cases",
@@ -61,10 +68,22 @@ const roles = [
   "warehouse_manager",
   "warehouse_officer",
   "processing_supervisor",
+  "production_assistant",
+  "production_assistant_weighbridge",
+  "quality_manager",
   "finance_officer",
   "auditor",
   "viewer",
 ];
+const reportViews: Record<ReportType, string> = {
+  Stock: "Coffee Lots", Receipts: "Warehouse Receipts", Processing: "Processing",
+  Dispatch: "Dispatch", "Quantity Issues": "Warehouse Receipts", Billing: "Finance",
+  "Storage Loss": "Storage Loss", Bags: "Bag Control", Labour: "Labour",
+  Generator: "Generator Requests", Arrears: "Arrears Cases", Documents: "Documents",
+  Audit: "Audit History",
+};
+const reportTypes = Object.keys(reportViews) as ReportType[];
+
 type ApprovalItem = ApprovalRow & {
   reference: string;
   request: string;
@@ -116,12 +135,18 @@ function downloadReport(title: string, csv: string) {
 
 export function ManagementOperations({
   activeView,
+  focusId,
   onNavigate,
+  onReviewsChanged,
   initialReportType = "Stock",
+  allowedViews = null,
 }: {
   activeView: string;
+  focusId?: string;
   onNavigate?: (intent: { view: string; focusId?: string }) => void;
+  onReviewsChanged?: () => void;
   initialReportType?: ReportType;
+  allowedViews?: string[] | null;
 }) {
   const [scopedMessage, setScopedMessage] = useState({ view: "", text: "" });
   const message = scopedMessage.view === activeView ? scopedMessage.text : "";
@@ -129,7 +154,6 @@ export function ManagementOperations({
     setScopedMessage({ view: activeView, text });
   const [approvals, setApprovals] = useState<ApprovalItem[]>([]);
   const [selectedApprovalId, setSelectedApprovalId] = useState("");
-  const [decisionNote, setDecisionNote] = useState("");
   const [documentRecords, setDocumentRecords] = useState<DocumentRow[]>([]);
   const [selectedDocumentId, setSelectedDocumentId] = useState("");
   const [audit, setAudit] = useState<AuditViewRow[]>([]);
@@ -160,13 +184,18 @@ export function ManagementOperations({
       last_sign_in_at?: string | null;
     }[]
   >([]);
+  const [selectedAccessUserId, setSelectedAccessUserId] = useState("");
+  const [viewOverrides, setViewOverrides] = useState<ViewOverride[]>([]);
+  const [savingView, setSavingView] = useState("");
   const [businessReferences, setBusinessReferences] = useState<
     BusinessReference[]
   >([]);
   const [reportClients, setReportClients] = useState<
     { id: string; legal_name: string }[]
   >([]);
-  const [reportType, setReportType] = useState<ReportType>(initialReportType);
+  const visibleReportTypes = reportTypes.filter((type) => !allowedViews || allowedViews.includes(reportViews[type]));
+  const [reportType, setReportType] = useState<ReportType>(visibleReportTypes.includes(initialReportType) ? initialReportType : visibleReportTypes[0] ?? initialReportType);
+  const [appliedReportFilters, setAppliedReportFilters] = useState("All accessible records");
   const [reportFrom, setReportFrom] = useState("");
   const [reportTo, setReportTo] = useState("");
   const [reportClientId, setReportClientId] = useState("");
@@ -196,6 +225,7 @@ export function ManagementOperations({
   const selectedReportRow = reportTable.rows.find(
     (item) => item.id === selectedReportRowId,
   );
+  const selectedAccessProfile = profiles.find((item) => item.id === selectedAccessUserId);
   const notice = message && (
     <div className="operation-message" role="status">
       <Check size={17} />
@@ -215,7 +245,12 @@ export function ManagementOperations({
       const profileById = new Map(
         data.profiles.map((profile) => [profile.id, profile.full_name]),
       );
+      if (activeView === "Administration" && !data.adminUsers.length) throw new Error("The administrator user list could not be loaded.");
       setProfiles(data.adminUsers.length ? data.adminUsers : data.profiles);
+      if (activeView === "Administration") {
+        setViewOverrides(await loadViewOverrides());
+        setSelectedAccessUserId((current) => current || data.adminUsers[0].id);
+      }
       setBusinessReferences(data.businessReferences);
       setReportClients(data.clients);
       setManagementClients(data.clients);
@@ -268,10 +303,10 @@ export function ManagementOperations({
   useEffect(() => {
     // eslint-disable-next-line react-hooks/set-state-in-effect
     void reloadManagement();
-  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [activeView]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => {
-    if (activeView === "Reports" && reportTable.columns.length === 0)
-      void refreshReport("Stock");
+    if (activeView === "Reports" && reportTable.columns.length === 0 && visibleReportTypes.length)
+      void refreshReport(reportType);
   }, [activeView]); // eslint-disable-line react-hooks/exhaustive-deps
 
   async function openArrearsCase(event: FormEvent<HTMLFormElement>) {
@@ -324,26 +359,7 @@ export function ManagementOperations({
     }
   }
 
-  async function decideSelected(decision: "APPROVED" | "REJECTED") {
-    const item = approvals.find(
-      (approval) => approval.id === selectedApprovalId,
-    );
-    if (!item) return;
-    if (!decisionNote.trim()) {
-      setMessage("Enter a decision note before approving or rejecting.");
-      return;
-    }
-    try {
-      await decideApproval(item.id, decision, decisionNote.trim());
-      await reloadManagement();
-      setDecisionNote("");
-      setMessage(
-        `${item.reference} ${decision.toLowerCase()} by an independent reviewer.`,
-      );
-    } catch (error) {
-      setMessage(error instanceof Error ? error.message : "Approval failed.");
-    }
-  }
+
 
   async function saveProfile(id: string, role: string, active: boolean) {
     try {
@@ -356,6 +372,20 @@ export function ManagementOperations({
           ? error.message
           : "User access could not be updated.",
       );
+    }
+  }
+
+  async function saveViewAccess(view: string, value: string) {
+    if (!selectedAccessProfile) return;
+    setSavingView(view);
+    try {
+      await setViewOverride(selectedAccessProfile.id, view, value === "default" ? null : value === "allow");
+      setViewOverrides(await loadViewOverrides());
+      setMessage(`${view} access updated for ${selectedAccessProfile.full_name}.`);
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : "Feature access could not be saved.");
+    } finally {
+      setSavingView("");
     }
   }
 
@@ -483,6 +513,7 @@ export function ManagementOperations({
   }
 
   async function refreshReport(nextType = reportType, reset = false) {
+    if (!visibleReportTypes.includes(nextType)) return;
     setReportLoading(true);
     try {
       const next = await loadReportTable(nextType, {
@@ -491,6 +522,7 @@ export function ManagementOperations({
         clientId: reset ? "" : reportClientId,
       });
       setReportTable(next);
+      setAppliedReportFilters(reset ? "All accessible records" : `${reportFrom || "Beginning"} through ${reportTo || "Today"} · ${reportClients.find(client=>client.id===reportClientId)?.legal_name ?? "All clients"}`);
       if (reset) {
         setReportFrom("");
         setReportTo("");
@@ -710,22 +742,7 @@ export function ManagementOperations({
             className="report-catalog"
             aria-label="All operational reports"
           >
-            {(
-              [
-                "Stock",
-                "Receipts",
-                "Processing",
-                "Dispatch",
-                "Billing",
-                "Storage Loss",
-                "Bags",
-                "Labour",
-                "Generator",
-                "Arrears",
-                "Documents",
-                "Audit",
-              ] as ReportType[]
-            ).map((type) => (
+            {visibleReportTypes.map((type) => (
               <button
                 className={reportType === type ? "active" : ""}
                 type="button"
@@ -737,7 +754,9 @@ export function ManagementOperations({
               >
                 {type}
                 <small>
-                  {type === "Bags"
+                  {type === "Quantity Issues"
+                    ? "Difference ranking"
+                    : type === "Bags"
                     ? "Client-owned bags"
                     : type === "Generator"
                       ? "Generator requests"
@@ -774,22 +793,7 @@ export function ManagementOperations({
                   void refreshReport(nextType);
                 }}
               >
-                {(
-                  [
-                    "Stock",
-                    "Receipts",
-                    "Processing",
-                    "Dispatch",
-                    "Billing",
-                    "Storage Loss",
-                    "Bags",
-                    "Labour",
-                    "Generator",
-                    "Arrears",
-                    "Documents",
-                    "Audit",
-                  ] as ReportType[]
-                ).map((type) => (
+                {visibleReportTypes.map((type) => (
                   <option key={type}>{type}</option>
                 ))}
               </select>
@@ -838,10 +842,10 @@ export function ManagementOperations({
                 <p>
                   {reportLoading
                     ? "Loading database records..."
-                    : `${filteredReportRows.length} record${filteredReportRows.length === 1 ? "" : "s"} with the current filters`}
+                    : `${filteredReportRows.length} ${reportType === "Quantity Issues" ? "services" : `record${filteredReportRows.length === 1 ? "" : "s"}`} with the current filters`}
                 </p>
               </div>
-              <div className="no-print">
+              <div className="no-print"><ExcelExportButton disabled={reportLoading || !reportTable.columns.length} report={{title:`${reportType} report`,filters:`${appliedReportFilters} · Search: ${reportSearch || "All"}`,rows:filteredReportRows.map(row=>Object.fromEntries(reportTable.columns.map((column,index)=>{const value=row.values[index] ?? "";return [column,reportCell(column,value)];})))}} />
                 <button
                   className="secondary-button"
                   type="button"
@@ -857,10 +861,11 @@ export function ManagementOperations({
                   disabled={!reportTable.columns.length}
                 >
                   <Download size={15} />
-                  Export for Excel
+                  Export CSV
                 </button>
               </div>
             </header>
+            {reportType === "Quantity Issues" && <p className="form-note">Ranked by recorded differences or rejected jobs. Processing output shortage includes classified process loss, which may be within the agreed allowance. Rebagging and blending issues count rejected jobs.</p>}
             <div className="report-table-scroll">
               <div
                 className="dynamic-report-table"
@@ -877,12 +882,13 @@ export function ManagementOperations({
                 </div>
                 {filteredReportRows.map((row) => (
                   <div
-                    className="clickable-row"
-                    role="button"
-                    tabIndex={0}
+                    className={reportType === "Quantity Issues" ? "" : "clickable-row"}
+                    role={reportType === "Quantity Issues" ? undefined : "button"}
+                    tabIndex={reportType === "Quantity Issues" ? undefined : 0}
                     key={row.id}
-                    onClick={() => setSelectedReportRowId(row.id)}
+                    onClick={() => { if (reportType !== "Quantity Issues") setSelectedReportRowId(row.id); }}
                     onKeyDown={(event) => {
+                      if (reportType === "Quantity Issues") return;
                       if (event.key === "Enter" || event.key === " ")
                         setSelectedReportRowId(row.id);
                     }}
@@ -1008,6 +1014,7 @@ export function ManagementOperations({
 
       {activeView === "Approvals" && (
         <>
+          <ApprovalCenter onChanged={onReviewsChanged} />
           <div className="document-rule">
             <ShieldCheck size={19} />
             <div>
@@ -1029,7 +1036,7 @@ export function ManagementOperations({
                   <span>Status</span>
                   <span>Action</span>
                 </div>
-                {approvals.map((item) => (
+                {approvals.filter(item => item.status !== "PENDING").map((item) => (
                   <div
                     className={
                       item.id === selectedApprovalId ? "selected-row" : ""
@@ -1045,8 +1052,8 @@ export function ManagementOperations({
                       <button
                         type="button"
                         onClick={() => {
+                          if (item.status === "PENDING") { window.location.assign(operationUrl("APPROVAL", item.id)); return; }
                           setSelectedApprovalId(item.id);
-                          setDecisionNote("");
                         }}
                       >
                         Details
@@ -1100,36 +1107,7 @@ export function ManagementOperations({
                   </div>
                 </dl>
                 {selectedApproval.status === "PENDING" ? (
-                  <div className="approval-decision">
-                    <label>
-                      Decision note
-                      <textarea
-                        value={decisionNote}
-                        onChange={(event) =>
-                          setDecisionNote(event.target.value)
-                        }
-                        placeholder="Reason and evidence checked"
-                      />
-                    </label>
-                    <div>
-                      <button
-                        className="primary-button"
-                        type="button"
-                        onClick={() => decideSelected("APPROVED")}
-                        disabled={!decisionNote.trim()}
-                      >
-                        Approve
-                      </button>
-                      <button
-                        className="secondary-button reject"
-                        type="button"
-                        onClick={() => decideSelected("REJECTED")}
-                        disabled={!decisionNote.trim()}
-                      >
-                        Reject
-                      </button>
-                    </div>
-                  </div>
+                  <a className="primary-button" href={operationUrl("APPROVAL", selectedApproval.id)}>Review full record and evidence</a>
                 ) : (
                   <p className="decision-record">
                     Decision:{" "}
@@ -1272,6 +1250,7 @@ export function ManagementOperations({
         </>
       )}
 
+      {activeView === "Administration" && <ReviewPolicySettings />}
       {activeView === "Administration" && (
         <>
           <div className="document-rule">
@@ -1395,6 +1374,38 @@ export function ManagementOperations({
                 </div>
               ))}
             </div>
+          </section>
+          <section className="record-panel admin-feature-panel" aria-label="Feature access">
+            <div>
+              <h3>Feature access</h3>
+              <p>Choose who can open and read each module. The role still controls creating, changing, posting, and approving records.</p>
+              <label>
+                Staff user
+                <select value={selectedAccessUserId} onChange={(event) => setSelectedAccessUserId(event.target.value)}>
+                  {profiles.map((item) => <option key={item.id} value={item.id}>{item.full_name}</option>)}
+                </select>
+              </label>
+            </div>
+            {selectedAccessProfile && <div className="admin-feature-list">
+              {configurableViews.map((view) => {
+                const override = viewOverrides.find((item) => item.profile_id === selectedAccessProfile.id && item.view_key === view);
+                const roleDefault = canAccessView(selectedAccessProfile.role, view);
+                return <label key={view}>
+                  <span><strong>{view}</strong><small>Role default: {roleDefault ? "Allowed" : "Denied"}</small></span>
+                  <select
+                    aria-label={`${view} access for ${selectedAccessProfile.full_name}`}
+                    value={override ? override.allowed ? "allow" : "deny" : "default"}
+                    disabled={Boolean(savingView)}
+                    onChange={(event) => void saveViewAccess(view, event.target.value)}
+                  >
+                    <option value="default">Use role default</option>
+                    <option value="allow">Allow reading</option>
+                    <option value="deny">Deny reading</option>
+                  </select>
+                </label>;
+              })}
+            </div>}
+            {savingView && <p role="status">Saving {savingView} access...</p>}
           </section>
         </>
       )}

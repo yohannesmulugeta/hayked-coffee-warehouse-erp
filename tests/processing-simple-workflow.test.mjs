@@ -6,7 +6,7 @@ async function source(path) {
   return readFile(new URL(path, import.meta.url), "utf8").catch(() => "");
 }
 
-test("processing requests enter approval automatically and ECX remains optional", async () => {
+test("processing requests save as drafts before submission and ECX remains optional", async () => {
   const [migration, data, processing, page] = await Promise.all([
     source("../supabase/migrations/20260901090000_simplify_processing_approval_flow.sql"),
     source("../lib/erp-data.ts"),
@@ -26,7 +26,8 @@ test("processing requests enter approval automatically and ECX remains optional"
   assert.match(migration, /revoke all on function public\.queue_processing_request\(uuid\).*authenticated/i);
   assert.match(migration, /revoke all on function public\.transition_processing_request\(uuid, text\).*authenticated/i);
   assert.doesNotMatch(migration, /Complete the ECX check.*before approval/);
-  assert.match(data, /create_and_submit_processing_request/);
+  assert.match(data, /save_processing_request/);
+  assert.match(processing, /saved as draft with/);
   assert.match(data, /approve_and_queue_processing_request/);
   assert.doesNotMatch(data, /processingRpc/);
   assert.match(processing, /Optional ECX information/);

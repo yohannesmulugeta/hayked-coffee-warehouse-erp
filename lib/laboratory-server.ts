@@ -1,7 +1,7 @@
 import { createClient } from "@supabase/supabase-js";
 
-const readRoles = new Set(["system_admin", "warehouse_manager", "warehouse_officer", "processing_supervisor", "finance_officer", "auditor", "viewer"]);
-const sendRoles = new Set(["system_admin", "warehouse_manager"]);
+const readRoles = new Set(["system_admin", "warehouse_manager", "warehouse_officer", "processing_supervisor", "quality_manager", "finance_officer", "auditor", "viewer"]);
+const sendRoles = new Set(["system_admin", "warehouse_manager", "quality_manager"]);
 
 export async function authorizedLaboratoryReport(request: Request, reportId: string, action: "read" | "send") {
   if (!/^[0-9a-f-]{36}$/i.test(reportId)) throw new Error("Invalid report reference.");
@@ -22,11 +22,12 @@ export async function authorizedLaboratoryReport(request: Request, reportId: str
     .select("id,sample_id,version,snapshot,approved_at").eq("id", reportId).maybeSingle();
   if (reportError || !report) throw new Error("Report not found.");
   const { data: sample, error: sampleError } = await db.from("lab_samples")
-    .select("id,sample_code,organization_id,client_id,status,report_version").eq("id", report.sample_id).maybeSingle();
+    .select("id,sample_code,organization_id,client_id,service_type,status,report_version").eq("id", report.sample_id).maybeSingle();
   if (sampleError || !sample || sample.organization_id !== actor.organization_id) throw new Error("Report not found.");
-  const { data: client, error: clientError } = await db.from("clients")
-    .select("id,email,legal_name,active").eq("id", sample.client_id).maybeSingle();
-  if (clientError || !client) throw new Error("Client not found.");
+  if (action === "send" && (sample.service_type === "COMPANY" || !sample.client_id)) throw new Error("Only client reports can be emailed.");
+  const { data: client, error: clientError } = sample.client_id ? await db.from("clients")
+    .select("id,email,legal_name,active").eq("id", sample.client_id).maybeSingle() : { data: null, error: null };
+  if (clientError || (sample.client_id && !client)) throw new Error("Client not found.");
   return { db, actor, report, sample, client };
 }
 

@@ -5,15 +5,15 @@ import { evaluateCompletion, evaluateOutputCompletion, queueProcessingRequest, t
 const evidence = { weighingEvidence: true, exceptionApproved: false };
 
 test("washed and unwashed processing use their correct agreement allowances", () => {
-  const washed = evaluateCompletion({ coffeeType: "Washed", inputKg: 1000, acceptedKg: 775, rejectsKg: {}, byproductKg: 200, processLossKg: 25, ...evidence });
+  const washed = evaluateCompletion({ coffeeType: "Washed", inputKg: 1000, acceptedKg: 975, rejectsKg: {}, byproductKg: 0, processLossKg: 25, ...evidence });
   assert.equal(washed.valid, true);
-  assert.equal(washed.actualPercent, 22.5);
+  assert.equal(washed.actualPercent, 2.5);
 
-  const unwashed = evaluateCompletion({ coffeeType: "Unwashed / UG", inputKg: 1000, acceptedKg: 975, rejectsKg: {}, byproductKg: 0, processLossKg: 25, ...evidence });
+  const unwashed = evaluateCompletion({ coffeeType: "Unwashed / UG", inputKg: 1000, acceptedKg: 790, rejectsKg: {}, byproductKg: 0, processLossKg: 210, ...evidence });
   assert.equal(unwashed.valid, true);
-  assert.equal(unwashed.actualPercent, 2.5);
+  assert.equal(unwashed.actualPercent, 21);
 
-  const above = evaluateCompletion({ coffeeType: "Unwashed / UG", inputKg: 1000, acceptedKg: 970, rejectsKg: {}, byproductKg: 0, processLossKg: 30, ...evidence });
+  const above = evaluateCompletion({ coffeeType: "Unwashed / UG", inputKg: 1000, acceptedKg: 780, rejectsKg: {}, byproductKg: 0, processLossKg: 220, ...evidence });
   assert.equal(above.valid, false);
   assert.match(above.errors.join(" "), /independent approval/i);
 });
@@ -28,7 +28,7 @@ test("request lines reject duplicate lots and processing outputs preserve catego
     { category: "CLIENT_REJECT", coffeeType: "WASHED", grade: "C Grade", preparation: "Reject", bagCount: 0, bagWeightKg: null, quantityKg: 20, warehouseSection: "R", certifications: [], weighingReference: "S-2", evidencePath: "", reason: "" },
     { category: "HAYKED_BYPRODUCT", coffeeType: "WASHED", grade: "Parchment", preparation: "Byproduct", bagCount: 0, bagWeightKg: null, quantityKg: 180, warehouseSection: "B", certifications: [], weighingReference: "S-3", evidencePath: "", reason: "" },
     { category: "PROCESS_LOSS", coffeeType: "WASHED", grade: "", preparation: "", bagCount: 0, bagWeightKg: null, quantityKg: 25, warehouseSection: "", certifications: [], weighingReference: "", evidencePath: "", reason: "Dust" },
-  ], false);
+  ], true);
   assert.equal(output.valid, true);
   assert.equal(output.totals.CLIENT_REJECT, 20);
   assert.equal(output.varianceKg, 0);
@@ -76,3 +76,12 @@ test("source lot category classification uses a strict positive allowlist", () =
   assert.equal(isCategoryEligible("FUTURE_CATEGORY"), false);
 });
 
+
+
+test("mixed washed and unwashed inputs explain the database restriction before saving", () => {
+  const line = { lotDatabaseId: "washed-1", lot: "LOT-1", coffeeType: "Washed", preparationType: "Export", grade: "Grade 1", requestedBags: 10, requestedKg: 600, certifications: [], specialInstruction: "", remark: "" };
+  const result = validateProcessingRequestLines([line, { ...line, lotDatabaseId: "unwashed-1", coffeeType: "Unwashed / UG" }]);
+  assert.equal(result.valid, false);
+  assert.match(result.errors.join(" "), /separate requests/);
+  assert.equal(validateProcessingRequestLines([line, { ...line, lotDatabaseId: "washed-2" }]).valid, true);
+});

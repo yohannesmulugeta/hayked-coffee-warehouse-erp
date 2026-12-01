@@ -3,12 +3,22 @@ export const appRoles = [
   "warehouse_manager",
   "warehouse_officer",
   "processing_supervisor",
+  "production_assistant",
+  "production_assistant_weighbridge",
+  "quality_manager",
   "finance_officer",
   "auditor",
   "viewer",
 ] as const;
 
 export type AppRole = (typeof appRoles)[number];
+
+export const configurableViews = [
+  "Clients", "Warehouse Receipts", "Coffee Lots", "Processing", "Laboratory",
+  "Dispatch", "Labour", "Finance", "Reports", "Approvals", "Agreements",
+  "Representatives", "Storage Loss", "Ownership Transfers", "Bag Control",
+  "Generator Requests", "Documents", "Audit History", "Arrears Cases",
+] as const;
 
 const viewAccess: Record<AppRole, ReadonlySet<string>> = {
   system_admin: new Set(["*"]),
@@ -21,12 +31,15 @@ const viewAccess: Record<AppRole, ReadonlySet<string>> = {
   warehouse_officer: new Set([
     "Dashboard", "Clients", "Warehouse Receipts", "Coffee Lots", "Processing", "Laboratory",
     "Dispatch", "Labour", "Reports", "Representatives", "Storage Loss",
-    "Ownership Transfers", "Bag Control", "Generator Requests", "Documents",
+    "Ownership Transfers", "Bag Control", "Generator Requests", "Documents", "Approvals",
   ]),
   processing_supervisor: new Set([
     "Dashboard", "Clients", "Coffee Lots", "Processing", "Laboratory", "Labour", "Reports",
     "Approvals", "Storage Loss", "Generator Requests", "Documents",
   ]),
+  quality_manager: new Set(["Dashboard", "Clients", "Coffee Lots", "Laboratory", "Approvals"]),
+  production_assistant: new Set(["Dashboard", "Clients", "Coffee Lots", "Processing", "Documents"]),
+  production_assistant_weighbridge: new Set(["Dashboard", "Clients", "Coffee Lots", "Processing", "Dispatch", "Documents"]),
   finance_officer: new Set([
     "Dashboard", "Clients", "Coffee Lots", "Laboratory", "Finance", "Reports", "Approvals",
     "Agreements", "Documents", "Audit History", "Arrears Cases",
@@ -57,6 +70,8 @@ const processingActionAccess: Record<string, ReadonlySet<ProcessingAction>> = {
   system_admin: new Set(["create", "approve", "queue", "start", "complete"]),
   warehouse_manager: new Set(["create", "approve", "queue", "start", "complete"]),
   processing_supervisor: new Set(["create", "approve", "queue", "start", "complete"]),
+  production_assistant: new Set(["create"]),
+  production_assistant_weighbridge: new Set(["create"]),
 };
 
 export function canPerformProcessingAction(role: string, action: ProcessingAction) {

@@ -42,9 +42,26 @@ test("processing actions are role-aware and system administrators can perform ev
   }
 });
 
+test("existing production assistant accounts retain their limited operational access", () => {
+  for (const role of ["production_assistant", "production_assistant_weighbridge"]) {
+    assert.equal(normalizeAppRole(role), role);
+    assert.equal(canAccessView(role, "Processing"), true);
+    assert.equal(permissions.canPerformProcessingAction(role, "create"), true);
+    for (const action of ["approve", "queue", "start", "complete"]) {
+      assert.equal(permissions.canPerformProcessingAction(role, action), false);
+    }
+    assert.equal(canManageCoreMasterData(role), false);
+    assert.equal(canAccessView(role, "Administration"), false);
+  }
+  assert.equal(canAccessView("production_assistant", "Dispatch"), false);
+  assert.equal(canAccessView("production_assistant_weighbridge", "Dispatch"), true);
+});
+
 test("laboratory is visible to staff without granting edit rights through navigation", () => {
-  for (const role of ["system_admin", "warehouse_manager", "processing_supervisor", "auditor", "viewer"]) {
+  for (const role of ["system_admin", "warehouse_manager", "processing_supervisor", "quality_manager", "auditor", "viewer"]) {
     assert.equal(canAccessView(role, "Laboratory"), true, role);
   }
   assert.equal(canAccessView("viewer", "Processing"), false);
+  assert.equal(canAccessView("quality_manager", "Finance"), false);
+  assert.equal(canAccessView("quality_manager", "Dispatch"), false);
 });

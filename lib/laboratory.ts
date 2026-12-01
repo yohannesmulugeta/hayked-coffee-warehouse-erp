@@ -1,7 +1,11 @@
 import { createSupabaseClient } from "./supabase/client";
+import { coffeeCategories, validLaboratoryGrade } from "./laboratory-fields";
 
 export type LabSample = {
-  id: string; organization_id: string; sample_code: string; client_id: string; lot_id: string | null;
+  id: string; organization_id: string; sample_code: string; client_id: string | null; lot_id: string | null;
+  service_type: "COMPANY" | "WAREHOUSE_CLIENT" | "EXTERNAL" | null; internal_entity: "HAYKED" | "SIBU" | null;
+  request_number: string | null; sample_reason: string | null; taken_by: string | null;
+  taken_at: string | null; collection_note: string | null;
   received_on: string; origin: string; process: string; status: "DRAFT" | "SUBMITTED" | "APPROVED";
   report_version: number; created_by: string; submitted_by: string | null; created_at: string;
   moisture_percent: number | null; screen_14_percent: number | null; shape_make: string | null;
@@ -20,10 +24,10 @@ export type LabResults = {
   cupValue: string; totalValue: string; proposedGrade: string; recommendation: string;
 };
 
-export type LabReport = { id: string; sample_id: string; version: number; approved_at: string; approved_by: string };
+export type LabReport = { id: string; sample_id: string; version: number; report_number: string | null; approved_at: string; approved_by: string };
 export type LabDelivery = { id: string; report_id: string; recipient_email: string; status: string; provider_message_id: string | null; created_at: string };
 export type LabClient = { id: string; legal_name: string; email: string | null; active: boolean };
-export type LabLot = { id: string; lot_number: string; client_id: string };
+export type LabLot = { id: string; lot_number: string; client_id: string; ownership_type: "CLIENT" | "HAYKED" };
 
 export const labResultsFromSample = (s: LabSample): LabResults => ({
   moisturePercent: s.moisture_percent?.toString() ?? "", screen14Percent: s.screen_14_percent?.toString() ?? "",
@@ -45,9 +49,9 @@ export async function loadLaboratoryData() {
   const db = createSupabaseClient();
   const [clients, lots, samples, reports, deliveries] = await Promise.all([
     db.from("clients").select("id,legal_name,email,active").order("legal_name"),
-    db.from("coffee_lots").select("id,lot_number,client_id").order("created_at", { ascending: false }).limit(500),
+    db.from("coffee_lots").select("id,lot_number,client_id,ownership_type").order("created_at", { ascending: false }).limit(500),
     db.from("lab_samples").select("*").order("created_at", { ascending: false }).limit(500),
-    db.from("lab_reports").select("id,sample_id,version,approved_at,approved_by").order("approved_at", { ascending: false }).limit(500),
+    db.from("lab_reports").select("id,sample_id,version,report_number,approved_at,approved_by").order("approved_at", { ascending: false }).limit(500),
     db.from("lab_report_deliveries").select("id,report_id,recipient_email,status,provider_message_id,created_at").order("created_at", { ascending: false }).limit(500),
   ]);
   return {
@@ -59,15 +63,28 @@ export async function loadLaboratoryData() {
   };
 }
 
-export async function createLabSample(input: { clientId: string; lotId: string; receivedOn: string; origin: string; process: string }) {
-  const { data, error } = await createSupabaseClient().rpc("create_lab_sample", {
-    p_client_id: input.clientId, p_lot_id: input.lotId || null, p_received_on: input.receivedOn,
-    p_origin: input.origin, p_process: input.process,
+export async function createLabSample(input: {
+  serviceType: "COMPANY" | "WAREHOUSE_CLIENT" | "EXTERNAL"; internalEntity: string; clientId: string; lotId: string;
+  receivedOn: string; origin: string; process: string; sampleReason: string;
+  takenBy: string; takenAt: string; collectionNote: string;
+}) {
+  if (!(coffeeCategories as readonly string[]).includes(input.process)) throw new Error("Choose Washed, Natural, or UG.");
+  const { data, error } = await createSupabaseClient().rpc("create_lab_service_sample", {
+    p_service_type: input.serviceType, p_internal_entity: input.serviceType === "COMPANY" ? input.internalEntity : null,
+    p_client_id: input.serviceType === "COMPANY" ? null : input.clientId,
+    p_lot_id: input.serviceType === "EXTERNAL" ? null : input.lotId || null,
+    p_received_on: input.receivedOn, p_origin: input.origin, p_process: input.process,
+    p_sample_reason: input.serviceType === "EXTERNAL" ? "CLIENT_REQUEST" : input.sampleReason,
+    p_taken_by: input.takenBy, p_taken_at: new Date(input.takenAt).toISOString(),
+    p_collection_note: input.collectionNote,
   });
   return checked(data as string | null, error, "The sample could not be registered.");
 }
 
-export async function saveLabSample(sampleId: string, results: LabResults) {
+export async function saveLabSample(sampleId: string, results: LabResults, category: string) {
+  if (results.proposedGrade && !validLaboratoryGrade(category, results.proposedGrade)) {
+    throw new Error("Choose a grade allowed for this coffee category.");
+  }
   const { error } = await createSupabaseClient().rpc("save_lab_sample", { p_sample_id: sampleId, p_results: results });
   if (error) throw new Error(error.message);
 }

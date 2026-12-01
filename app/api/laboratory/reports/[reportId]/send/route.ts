@@ -7,6 +7,7 @@ export async function POST(request: Request, context: { params: Promise<{ report
   try {
     const { reportId } = await context.params;
     const { db, actor, report, sample, client } = await authorizedLaboratoryReport(request, reportId, "send");
+    if (!client) return Response.json({ error: "External client record is missing." }, { status: 400 });
     if (sample.status !== "APPROVED" || sample.report_version !== report.version) {
       return Response.json({ error: "Only the current approved version can be emailed." }, { status: 409 });
     }
@@ -35,7 +36,7 @@ export async function POST(request: Request, context: { params: Promise<{ report
         method: "POST",
         headers: { authorization: `Bearer ${apiKey}`, "content-type": "application/json", "Idempotency-Key": deliveryId },
         body: JSON.stringify({
-          from, to: [recipient], subject: `Hayked coffee sample report ${sample.sample_code} (version ${report.version})`,
+          from, to: [recipient], subject: `Hayked laboratory report ${String((report.snapshot as Record<string, unknown>).report_number ?? sample.sample_code)} (version ${report.version})`,
           text: `Dear ${client.legal_name},\n\nPlease find attached the approved evaluation for sample ${sample.sample_code}.\n\nRegards,\nHayked Coffee Laboratory`,
           attachments: [{ filename: `${sample.sample_code}-v${report.version}.pdf`, content: Buffer.from(pdf).toString("base64") }],
         }),

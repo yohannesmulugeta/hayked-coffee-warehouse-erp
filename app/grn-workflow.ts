@@ -1,3 +1,5 @@
+import type { CoffeeProcessingMethod } from "./coffee-processing-methods";
+
 export type ReceiptStatus = "DRAFT" | "SUBMITTED" | "APPROVED" | "POSTED" | "REVERSED";
 export type CertificationStatus = "NOT_RECORDED" | "NOT_CERTIFIED" | "PENDING_VERIFICATION" | "VERIFIED";
 
@@ -12,13 +14,23 @@ export type WarehouseReceipt = {
   representative: string;
   receivedAt: string;
   warehouse: string;
+  warehouseDatabaseId?: string;
   section: string;
   truckPlate: string;
+  trailerPlate?: string;
+  paperNoteNumber?: string;
+  arrivalPurpose?: string;
+  declaredBags?: number;
+  declaredWeightKg?: number;
+  emptyBagWeightKg?: number;
+  vehicleTareWeightKg?: number;
+  correctionReason?: string;
   driverName: string;
   sealNumber: string;
   weighbridgeRef: string;
   origin: string;
   coffeeType: "Washed" | "Unwashed / UG";
+  processingMethod?: CoffeeProcessingMethod;
   grade: string;
   cropYear: number;
   bags: number;
@@ -43,6 +55,7 @@ export type WarehouseReceipt = {
 
 export type CoffeeLot = {
   databaseId?: string;
+  clientDatabaseId?: string;
   lotNumber: string;
   sourceGrn: string;
   client: string;

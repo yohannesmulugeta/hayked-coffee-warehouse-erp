@@ -19,6 +19,10 @@ export type ProcessingRequest = {
   grade: string;
   requestedBags: number;
   requestedKg: number;
+  product?: string;
+  expectedKg?: number;
+  expectedCoffeeType?: string;
+  expectedGrade?: string;
   certifications: ProcessingCertification[];
   otherCertification: string;
   requester: string;
@@ -66,24 +70,28 @@ export type ProcessingOutputLine = {
   weighingReference: string;
   evidencePath: string;
   reason: string;
+  rejectType?: string;
 };
 
 export function validateProcessingRequest(request: ProcessingRequest) {
   const errors: string[] = [];
-  if (!request.noteNumber.trim()) errors.push("Request note number is required.");
   if (!request.client.trim()) errors.push("Client is required.");
   if (!request.lot.trim()) errors.push("Warehouse receipt or lot number is required.");
   if (request.requestedKg <= 0) errors.push("Requested kg must be positive.");
   if (request.requestedBags <= 0) errors.push("Requested bags must be positive.");
+  if (request.expectedKg !== undefined && (!Number.isFinite(request.expectedKg) || request.expectedKg <= 0 || request.expectedKg > request.requestedKg)) errors.push("Expected production must be positive and cannot exceed input kg.");
+  if (request.expectedKg !== undefined && (!request.product?.trim() || !request.expectedCoffeeType?.trim() || !request.expectedGrade?.trim())) errors.push("Product, expected coffee type, and expected grade are required.");
   if (request.requester.trim() && request.approver.trim() && request.requester.trim().toLowerCase() === request.approver.trim().toLowerCase()) errors.push("Approver cannot be the same as requester.");
   return { valid: errors.length === 0, errors };
 }
 
-export function validateProcessingRequestLines(lines: ProcessingRequestLine[]) {
+export function validateProcessingRequestLines(lines: ProcessingRequestLine[], product?: string) {
   const errors: string[] = [];
   if (!lines.length) errors.push("At least one coffee lot is required.");
+  if (product?.trim().toLowerCase() === "sabia" && lines.some(line => line.sourceType !== "REJECT")) errors.push("Sabia inputs must be client rejects only.");
   if (new Set(lines.map((line) => line.lotDatabaseId)).size !== lines.length) errors.push("A source lot can only appear once.");
   const clients = new Set(lines.map((line) => line.clientDatabaseId).filter(Boolean));
+  if (new Set(lines.map((line) => line.coffeeType)).size > 1) errors.push("Mixing washed and unwashed coffee is currently blocked. Create separate requests for each coffee type.");
   if (clients.size > 1) errors.push("All processing input lots must belong to the same client.");
   lines.forEach((line, index) => {
     if (!line.lotDatabaseId) errors.push(`Line ${index + 1}: select a source lot.`);
@@ -97,7 +105,7 @@ export function validateProcessingRequestLines(lines: ProcessingRequestLine[]) {
   return { valid: errors.length === 0, errors };
 }
 
-export function evaluateOutputCompletion(inputKg: number, coffeeType: CoffeeProcessingType, lines: ProcessingOutputLine[], exceptionApproved: boolean) {
+export function evaluateOutputCompletion(inputKg: number, coffeeType: CoffeeProcessingType, lines: ProcessingOutputLine[], exceptionApproved: boolean, allowedKg?: number) {
   const totals = Object.fromEntries((["ACCEPTED_CLIENT_COFFEE", "CLIENT_REJECT", "HAYKED_BYPRODUCT", "REWORK", "PROCESS_LOSS"] as ProcessingOutputCategory[]).map((category) => [category, 0])) as Record<ProcessingOutputCategory, number>;
   const errors: string[] = [];
   lines.forEach((line, index) => {
@@ -108,8 +116,8 @@ export function evaluateOutputCompletion(inputKg: number, coffeeType: CoffeeProc
   });
   const outputKg = Object.values(totals).reduce((sum, value) => sum + value, 0);
   const varianceKg = inputKg - outputKg;
-  const allowedPercent = coffeeType === "Washed" ? 22.5 : 2.5;
-  const allowanceWeightKg = coffeeType === "Washed" ? totals.HAYKED_BYPRODUCT + totals.PROCESS_LOSS : totals.PROCESS_LOSS;
+  const allowedPercent = allowedKg === undefined ? (coffeeType === "Washed" ? 2.5 : 21) : (inputKg > 0 ? allowedKg / inputKg * 100 : 0);
+  const allowanceWeightKg = totals.HAYKED_BYPRODUCT + totals.PROCESS_LOSS;
   const actualPercent = inputKg > 0 ? allowanceWeightKg / inputKg * 100 : 0;
   const aboveAllowance = actualPercent > allowedPercent + 0.0001;
   if (!lines.length) errors.push("At least one output line is required.");
@@ -154,10 +162,8 @@ export function evaluateCompletion(completion: ProcessingCompletion) {
   const rejectsKg = Object.values(completion.rejectsKg).reduce((sum, value) => sum + value, 0);
   const outputKg = completion.acceptedKg + rejectsKg + completion.byproductKg + completion.processLossKg;
   const varianceKg = completion.inputKg - outputKg;
-  const allowedPercent = completion.coffeeType === "Washed" ? 22.5 : 2.5;
-  const allowanceWeightKg = completion.coffeeType === "Washed"
-    ? completion.byproductKg + completion.processLossKg
-    : completion.processLossKg;
+  const allowedPercent = completion.coffeeType === "Washed" ? 2.5 : 21;
+  const allowanceWeightKg = completion.byproductKg + completion.processLossKg;
   const actualPercent = completion.inputKg > 0 ? allowanceWeightKg / completion.inputKg * 100 : 0;
   const aboveAllowance = actualPercent > allowedPercent + 0.0001;
   const errors: string[] = [];

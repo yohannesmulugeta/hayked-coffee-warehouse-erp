@@ -1,9 +1,10 @@
 import { createSupabaseClient } from "./supabase/client";
+import { laboratoryDatabaseEnabled } from "./laboratory-config";
 import { activeOn, clientReadiness } from "@/app/client-onboarding";
 import type { CoffeeLot, StockMovement, WarehouseReceipt } from "@/app/grn-workflow";
 import type { ProcessingOutputLine, ProcessingRequest, ProcessingRequestLine } from "@/app/processing-workflow";
 import { countLabel } from "./ui-format";
-import { laboratoryDatabaseEnabled } from "./laboratory-config";
+import { isCoffeeProcessingMethod } from "@/app/coffee-processing-methods";
 
 type DbError = { message: string; code?: string } | null;
 
@@ -30,10 +31,14 @@ async function currentUserId() {
 }
 
 export type ClientRow = { id: string; code: string; legal_name: string; tin: string | null; phone?: string | null; email?: string | null; active: boolean };
-type AgreementRow = { id: string; client_id: string; agreement_number: string; effective_from: string; effective_to: string | null; tariff_version: string; default_bag_weight_kg: number; status: string };
-type RepresentativeRow = { id: string; client_id: string; full_name: string; identity_number: string; phone: string | null; valid_from: string; valid_to: string | null; active: boolean };
-type WarehouseRow = { id: string; name: string };
+type AgreementRow = { family_id?: string; renewed_from_id?: string | null; id: string; client_id: string; agreement_number: string; effective_from: string; effective_to: string | null; tariff_version: string; default_bag_weight_kg: number; status: string };
+type RepresentativeRow = { agreement_id?: string | null; identity_type?: "FAYDA" | "COMPANY_ID" | null; id: string; client_id: string; full_name: string; identity_number: string; phone: string | null; valid_from: string; valid_to: string | null; active: boolean };
+type WarehouseRow = { id: string; name: string; code: string };
 type ReceiptRow = {
+  processing_method?: string | null;
+  trailer_plate?: string | null; paper_note_number?: string | null; arrival_purpose?: string | null;
+  declared_bags?: number | null; declared_weight_kg?: number | null; empty_bag_weight_kg?: number;
+  vehicle_tare_weight_kg?: number | null; correction_reason?: string | null;
   id: string; receipt_number: string; warehouse_id: string; client_id: string; agreement_id: string;
   representative_id: string | null; arrival_at: string; coffee_type: "WASHED" | "UNWASHED_UG";
   bag_count: number; net_weight_kg: number; vehicle_plate: string; status: WarehouseReceipt["status"];
@@ -54,7 +59,7 @@ export type ProfileRow = { id: string; full_name: string; role: string; active: 
 
 export type CoreClient = { id: string; code: string; name: string; tin: string; phone: string; email: string; active: boolean; agreement: string; stock: string; status: string };
 export type CoreAgreement = { id: string; clientId: string; number: string; client: string; source: string; effective: string; effectiveFrom: string; expiry: string; effectiveTo: string | null; tariff: string; defaultBagWeightKg: number; status: string };
-export type CoreRepresentative = { id: string; clientId: string; name: string; identityNumber: string; client: string; phone: string; scope: string; validFrom: string; expiry: string; validTo: string | null; status: string };
+export type CoreRepresentative = { agreementId?: string | null; identityType?: "FAYDA" | "COMPANY_ID" | null; id: string; clientId: string; name: string; identityNumber: string; client: string; phone: string; scope: string; validFrom: string; expiry: string; validTo: string | null; status: string };
 
 export type CoreData = {
   clients: CoreClient[];
@@ -67,7 +72,7 @@ export type CoreData = {
   tariffs: { code: string; name: string; active: boolean }[];
 };
 
-export type GlobalSearchResult = { id: string; kind: "Client" | "Agreement" | "GRN" | "Lot" | "Processing" | "Dispatch" | "Invoice" | "Payment" | "Document"; title: string; context: string; view: string };
+export type GlobalSearchResult = { id: string; kind: "Client" | "Agreement" | "GRN" | "Lot" | "Processing" | "Dispatch" | "Invoice" | "Payment" | "Document" | "Physical check" | "Special job" | "Lab sample" | "Bag charge"; title: string; context: string; view: string };
 
 export type DashboardData = {
   metrics: { label: string; value: number; unit: string; detail: string }[];
@@ -81,7 +86,7 @@ export type DashboardData = {
 
 export async function loadDashboardData(): Promise<DashboardData> {
   const db = createSupabaseClient();
-  const [lotResult, orderResult, movementResult, approvalResult, agreementResult, invoiceResult, auditResult, profileResult, clientResult, receiptResult, dispatchResult, paymentResult, documentResult] = await Promise.all([
+  const [lotResult, orderResult, movementResult, approvalResult, agreementResult, invoiceResult, auditResult, profileResult, clientResult, receiptResult, dispatchResult, paymentResult, documentResult, checkResult, jobResult, sampleResult, bagChargeResult] = await Promise.all([
     db.from("coffee_lots").select("id,lot_number,client_id,lot_category,ownership_type,bag_count,quantity_kg,status"),
     db.from("processing_orders").select("id,order_number,client_id,status,input_kg"),
     db.from("stock_movements").select("movement_type,quantity_kg,occurred_at").order("occurred_at"),
@@ -95,6 +100,10 @@ export async function loadDashboardData(): Promise<DashboardData> {
     db.from("dispatch_orders").select("id,dispatch_number,client_id,status"),
     db.from("payments").select("id,payment_number,client_id,bank_reference,direction"),
     db.from("documents").select("id,document_number,file_name,status"),
+    db.from("quantity_checks").select("id,stage,reference_id,client_id,evidence_reference,status"),
+    db.from("coffee_transform_jobs").select("id,job_type,client_id,evidence_reference,status"),
+    laboratoryDatabaseEnabled ? db.from("lab_samples").select("id,sample_code,request_number,client_id,internal_entity,status") : Promise.resolve({ data: [] as { id: string; sample_code: string; request_number: string | null; client_id: string | null; internal_entity: string | null; status: string }[], error: null }),
+    db.from("empty_bag_charge_runs").select("id,run_number,client_id,status"),
   ]);
   const lots = result(lotResult.data, lotResult.error) as { id: string; lot_number: string; client_id: string; lot_category: string | null; ownership_type: string; bag_count: number; quantity_kg: number; status: string }[];
   const orders = result(orderResult.data, orderResult.error) as { id: string; order_number: string; client_id: string; status: string; input_kg: number }[];
@@ -109,6 +118,15 @@ export async function loadDashboardData(): Promise<DashboardData> {
   const dispatches = result(dispatchResult.data, dispatchResult.error) as { id: string; dispatch_number: string; client_id: string; status: string }[];
   const payments = result(paymentResult.data, paymentResult.error) as { id: string; payment_number: string; client_id: string; bank_reference: string; direction: string }[];
   const documents = result(documentResult.data, documentResult.error) as { id: string; document_number: string; file_name: string; status: string }[];
+  // New workflow tables may not exist in an older deployment. Other errors must remain visible.
+  const optionalRows = <T,>(data: T[] | null, error: DbError): T[] => {
+    if (error && !["42P01", "PGRST205"].includes(error.code ?? "")) throw new Error(friendlyDatabaseError(error, "A workflow queue could not be loaded."));
+    return data ?? [];
+  };
+  const checks = optionalRows(checkResult.data as { id: string; stage: string; reference_id: string; client_id: string; evidence_reference: string; status: string }[] | null, checkResult.error);
+  const jobs = optionalRows(jobResult.data as { id: string; job_type: string; client_id: string; evidence_reference: string; status: string }[] | null, jobResult.error);
+  const samples = optionalRows(sampleResult.data as { id: string; sample_code: string; request_number: string | null; client_id: string | null; internal_entity: string | null; status: string }[] | null, sampleResult.error);
+  const bagCharges = optionalRows(bagChargeResult.data as { id: string; run_number: string; client_id: string; status: string }[] | null, bagChargeResult.error);
   const activeLots = lots.filter((item) => Number(item.quantity_kg) > 0 && !["CLOSED", "DISPATCHED", "REVERSED"].includes(item.status));
   const metric = (filter: (lot: typeof activeLots[number]) => boolean) => {
     const rows = activeLots.filter(filter);
@@ -133,7 +151,9 @@ export async function loadDashboardData(): Promise<DashboardData> {
   });
   const today = new Date();
   const inThirtyDays = new Date(today); inThirtyDays.setDate(today.getDate() + 30);
-  const pendingApprovals = approvals.filter((item) => item.status === "PENDING").length;
+  const pendingApprovals = approvals.filter((item) => item.status === "PENDING").length
+    + checks.filter((item) => item.status === "PENDING").length
+    + jobs.filter((item) => item.status === "PENDING").length;
   const profileById = new Map(profiles.map((item) => [item.id, item.full_name]));
   const clientById = new Map(clients.map((item) => [item.id, item.legal_name]));
   return {
@@ -152,6 +172,7 @@ export async function loadDashboardData(): Promise<DashboardData> {
     movements: movementDays,
     attention: [
       { count: pendingApprovals, label: "Pending approvals", note: "Independent review queue", tone: "red" },
+      { count: bagCharges.filter((item) => item.status === "PENDING_REVIEW").length, label: "Bag charges awaiting review", note: "Open Billing → Storage Review", tone: "red" },
       { count: agreements.filter((item) => item.status === "ACTIVE" && item.effective_to && new Date(item.effective_to) >= today && new Date(item.effective_to) <= inThirtyDays).length, label: "Agreements expiring", note: "Within the next 30 days", tone: "amber" },
       { count: approvals.filter((item) => item.status === "PENDING" && item.request_type === "PROCESSING_EXCEPTION").length, label: "Processing exceptions", note: "Evidence and approval required", tone: "red" },
       { count: invoices.filter((item) => ["ISSUED", "PARTIALLY_PAID"].includes(item.status)).length, label: "Open invoices", note: "Release requires payment or credit", tone: "amber" },
@@ -173,22 +194,27 @@ export async function loadDashboardData(): Promise<DashboardData> {
       ...invoices.map((item) => ({ id: item.id, kind: "Invoice" as const, title: item.invoice_number, context: `${clientById.get(item.client_id) ?? "Unknown client"} - ${item.status.replaceAll("_", " ")}`, view: "Finance" })),
       ...payments.map((item) => ({ id: item.id, kind: "Payment" as const, title: item.payment_number, context: `${clientById.get(item.client_id) ?? "Unknown client"} - ${item.bank_reference}`, view: "Finance" })),
       ...documents.map((item) => ({ id: item.id, kind: "Document" as const, title: item.document_number, context: `${item.file_name} - ${item.status.replaceAll("_", " ")}`, view: "Documents" })),
+      ...checks.map((item) => ({ id: item.id, kind: "Physical check" as const, title: `${item.stage.replaceAll("_", " ")} · ${item.evidence_reference}`, context: `${clientById.get(item.client_id) ?? "Unknown client"} - ${item.status.replaceAll("_", " ")}`, view: "Approvals" })),
+      ...jobs.map((item) => ({ id: item.id, kind: "Special job" as const, title: `${item.job_type === "BLEND" ? "Blending" : "Rebagging"} · ${item.evidence_reference}`, context: `${clientById.get(item.client_id) ?? "Unknown client"} - ${item.status.replaceAll("_", " ")}`, view: "Processing" })),
+      ...samples.map((item) => ({ id: item.id, kind: "Lab sample" as const, title: item.request_number ?? item.sample_code, context: `${item.internal_entity ?? (item.client_id ? clientById.get(item.client_id) : null) ?? "Existing sample"} - ${item.status.replaceAll("_", " ")}`, view: "Laboratory" })),
+      ...bagCharges.map((item) => ({ id: item.id, kind: "Bag charge" as const, title: item.run_number, context: `${clientById.get(item.client_id) ?? "Unknown client"} - ${item.status.replaceAll("_", " ")}`, view: "Finance" })),
     ],
   };
 }
 
 export async function loadCoreData(): Promise<CoreData> {
   const db = createSupabaseClient();
-  const [clientResult, agreementResult, representativeResult, warehouseResult, receiptResult, lotResult, movementResult, profileResult, tariffResult] = await Promise.all([
+  const [clientResult, agreementResult, representativeResult, warehouseResult, receiptResult, lotResult, movementResult, profileResult, tariffResult, outputResult] = await Promise.all([
     db.from("clients").select("id,code,legal_name,tin,phone,email,active").order("code"),
-    db.from("agreements").select("id,client_id,agreement_number,effective_from,effective_to,tariff_version,default_bag_weight_kg,status").order("agreement_number"),
-    db.from("authorized_representatives").select("id,client_id,full_name,identity_number,phone,valid_from,valid_to,active").order("full_name"),
-    db.from("warehouses").select("id,name").eq("active", true),
+    db.from("agreements").select("id,client_id,family_id,renewed_from_id,agreement_number,effective_from,effective_to,tariff_version,default_bag_weight_kg,status").order("agreement_number"),
+    db.from("authorized_representatives").select("id,client_id,agreement_id,identity_type,full_name,identity_number,phone,valid_from,valid_to,active").order("full_name"),
+    db.from("warehouses").select("id,name,code").eq("active", true),
     db.from("warehouse_receipts").select("*").order("created_at", { ascending: false }),
     db.from("coffee_lots").select("id,lot_number,receipt_id,client_id,coffee_type,lot_category,ownership_type,bag_count,quantity_kg,section,status,certification_status,certification_schemes,certificate_number,certification_issuer,certification_valid_from,certification_valid_to").order("created_at", { ascending: false }),
     db.from("stock_movements").select("id,lot_id,movement_type,quantity_kg,bag_delta,reference_type,reference_id").order("occurred_at", { ascending: false }),
     db.from("profiles").select("id,full_name,role,active"),
     db.from("tariff_versions").select("version_code,description,active").order("effective_from", { ascending: false }),
+    db.from("processing_outputs").select("child_lot_id,grade").not("child_lot_id", "is", null),
   ]);
   const clients = result(clientResult.data as ClientRow[] | null, clientResult.error);
   const agreements = result(agreementResult.data as AgreementRow[] | null, agreementResult.error);
@@ -196,6 +222,7 @@ export async function loadCoreData(): Promise<CoreData> {
   const warehouses = result(warehouseResult.data as WarehouseRow[] | null, warehouseResult.error);
   const receipts = result(receiptResult.data as ReceiptRow[] | null, receiptResult.error);
   const lots = result(lotResult.data as LotRow[] | null, lotResult.error);
+  const outputByLot = new Map(result(outputResult.data as { child_lot_id: string; grade: string | null }[] | null, outputResult.error).map(output => [output.child_lot_id, output]));
   const movements = result(movementResult.data as MovementRow[] | null, movementResult.error);
   const profiles = result(profileResult.data as ProfileRow[] | null, profileResult.error);
   const tariffs = result(tariffResult.data as { version_code: string; description: string | null; active: boolean }[] | null, tariffResult.error);
@@ -229,7 +256,7 @@ export async function loadCoreData(): Promise<CoreData> {
       effectiveTo: item.effective_to, tariff: item.tariff_version, defaultBagWeightKg: Number(item.default_bag_weight_kg), status: item.status,
     })),
     representatives: representatives.map((item) => ({
-      id: item.id, clientId: item.client_id, name: item.full_name, identityNumber: item.identity_number,
+      id: item.id, clientId: item.client_id, agreementId: item.agreement_id, identityType: item.identity_type, name: item.full_name, identityNumber: item.identity_number,
       client: clientById.get(item.client_id)?.legal_name ?? "Unknown client", phone: item.phone ?? "-",
       scope: "Receipt, processing, dispatch", validFrom: item.valid_from, expiry: item.valid_to ?? "Open-ended",
       validTo: item.valid_to, status: item.active ? "ACTIVE" : "INACTIVE",
@@ -242,9 +269,15 @@ export async function loadCoreData(): Promise<CoreData> {
       agreement: agreementById.get(item.agreement_id)?.agreement_number ?? "-",
       representative: item.representative_id ? representativeById.get(item.representative_id)?.full_name ?? "-" : "-",
       receivedAt: item.arrival_at.slice(0, 16), warehouse: warehouseById.get(item.warehouse_id)?.name ?? "-",
+      warehouseDatabaseId: item.warehouse_id, trailerPlate: item.trailer_plate ?? "",
+      paperNoteNumber: item.paper_note_number ?? "", arrivalPurpose: item.arrival_purpose ?? "",
+      declaredBags: item.declared_bags ?? undefined, declaredWeightKg: item.declared_weight_kg == null ? undefined : Number(item.declared_weight_kg),
+      emptyBagWeightKg: Number(item.empty_bag_weight_kg ?? 0), vehicleTareWeightKg: item.vehicle_tare_weight_kg == null ? undefined : Number(item.vehicle_tare_weight_kg),
+      correctionReason: item.correction_reason ?? "",
       section: item.section, truckPlate: item.vehicle_plate, driverName: item.driver_name ?? "-", sealNumber: item.seal_number ?? "-",
       weighbridgeRef: item.weighbridge_reference ?? "-", origin: item.origin ?? "-",
-      coffeeType: item.coffee_type === "WASHED" ? "Washed" : "Unwashed / UG", grade: item.grade ?? "-",
+      coffeeType: item.coffee_type === "WASHED" ? "Washed" : "Unwashed / UG",
+      processingMethod: item.processing_method && isCoffeeProcessingMethod(item.processing_method) ? item.processing_method : item.coffee_type === "WASHED" ? "Washed" : "Unwashed", grade: item.grade ?? "-",
       cropYear: item.crop_year ?? new Date(item.arrival_at).getFullYear(), bags: item.bag_count,
       bagWeightKg: Number(item.bag_weight_kg ?? item.net_weight_kg / item.bag_count),
       grossWeightKg: Number(item.gross_weight_kg ?? item.net_weight_kg), tareWeightKg: Number(item.tare_weight_kg ?? 0),
@@ -259,9 +292,11 @@ export async function loadCoreData(): Promise<CoreData> {
     lots: lots.map((item) => {
       const receipt = item.receipt_id ? receiptById.get(item.receipt_id) : undefined;
       return {
-        databaseId: item.id, lotNumber: item.lot_number, sourceGrn: receipt?.receipt_number ?? "Derived lot",
-        client: clientById.get(item.client_id)?.legal_name ?? "Hayked", coffee: item.coffee_type === "WASHED" ? "Washed" : "Unwashed / UG",
-        grade: receipt?.grade ?? "-", section: item.section, bags: item.bag_count, weightKg: Number(item.quantity_kg), status: item.status,
+        databaseId: item.id, clientDatabaseId: item.client_id, lotNumber: item.lot_number, sourceGrn: receipt?.receipt_number ?? "Derived lot",
+        client: clientById.get(item.client_id)?.legal_name ?? "Hayked",
+        coffee: receipt?.processing_method && isCoffeeProcessingMethod(receipt.processing_method)
+          ? receipt.processing_method : item.coffee_type === "WASHED" ? "Washed" : "Unwashed / UG",
+        grade: outputByLot.get(item.id)?.grade ?? receipt?.grade ?? "-", section: item.section, bags: item.bag_count, weightKg: Number(item.quantity_kg), status: item.status,
         lotCategory: item.lot_category ?? null, ownershipType: item.ownership_type,
         certificationStatus: item.certification_status ?? "NOT_RECORDED", certificationSchemes: item.certification_schemes ?? [],
         certificateNumber: item.certificate_number ?? "", certificationIssuer: item.certification_issuer ?? "",
@@ -280,7 +315,7 @@ export async function loadCoreData(): Promise<CoreData> {
 
 export type NewClient = { code: string; legalName: string; tin: string; phone: string; email: string };
 export type NewAgreement = { clientId: string; agreementNumber: string; effectiveFrom: string; effectiveTo: string | null; status: "DRAFT" | "ACTIVE"; defaultBagWeightKg: number; tariffVersion: string };
-export type NewRepresentative = { clientId: string; fullName: string; identityNumber: string; phone: string; validFrom: string; validTo: string | null; active: boolean };
+export type NewRepresentative = { identityType?: "FAYDA" | "COMPANY_ID"; clientId: string; fullName: string; identityNumber: string; phone: string; validFrom: string; validTo: string | null; active: boolean };
 
 export async function createClientSetup(input: {
   client: NewClient;
@@ -447,14 +482,15 @@ export async function transitionGrn(receipt: WarehouseReceipt, targetStatus: War
 
 type ProcessingOrderRow = { id: string; order_number: string; completion_number: string | null; request_id: string | null; lot_id: string; client_id: string; queue_position: number; input_kg: number; status: string; accepted_client_kg: number; client_reject_kg: number; hayked_byproduct_kg: number; process_loss_kg: number; started_at: string | null; completed_at: string | null };
 type ProcessingRequestRow = {
-  id: string; request_number: string; request_note_number: string; request_date: string; client_name: string; client_id: string | null;
+  id: string; request_number: string; request_note_number: string | null; request_date: string; client_name: string; client_id: string | null;
   lot_reference: string; lot_id: string | null; coffee_type: "WASHED" | "UNWASHED_UG"; requested_preparation_type: string;
   grade: string; requested_bags: number; requested_kg: number; certifications: ProcessingRequest["certifications"];
+  product?: string; expected_kg?: number; expected_coffee_type?: string; expected_grade?: string;
   other_certification: string | null; requester_name: string; checker_name: string; approver_name: string; notes: string | null;
   scanned_document_attached: boolean; status: ProcessingRequest["status"]; queued_order_id: string | null; created_by: string;
 };
 export type ProcessingRequestLineRow = { id: string; request_id: string; line_number: number; lot_id: string; requested_preparation_type: string; grade: string; requested_bags: number; requested_kg: number; certifications: ProcessingRequest["certifications"]; special_instruction: string | null; remark: string | null };
-export type ProcessingOrderInputRow = { id: string; order_id: string; request_line_id: string | null; lot_id: string; input_bags: number; input_kg: number };
+export type ProcessingOrderInputRow = { id: string; order_id: string; request_line_id: string | null; lot_id: string; input_bags: number; input_kg: number; allowance_percent?: number; allowance_basis?: "UNPROCESSED" | "PROCESSED" | "REJECT" };
 export type ProcessingIntakeRow = { id: string; intake_number: string; order_id: string; intake_at: string; input_bags: number; input_kg: number; scale_reference: string; warehouse_issue_reference: string; machine_line: string; shift_name: string; received_by: string; client_monitor_present: boolean; client_monitor_name: string | null; intake_condition: string; evidence_path: string | null };
 export type ProcessingOutputRow = { id: string; order_id: string; line_number: number; category: ProcessingOutputLine["category"]; owner_type: "CLIENT" | "HAYKED" | "NONE"; coffee_type: "WASHED" | "UNWASHED_UG" | null; grade: string | null; preparation: string | null; bag_count: number; bag_weight_kg: number | null; quantity_kg: number; warehouse_section: string | null; certifications: ProcessingRequest["certifications"]; weighing_reference: string | null; evidence_path: string | null; reason: string | null; child_lot_id: string | null };
 export type ProcessingOutputSourceRow = { output_id: string; input_id: string };
@@ -491,8 +527,8 @@ export async function loadProcessingData(): Promise<ProcessingData> {
     db.from("stock_reservations").select("id,processing_order_id,lot_id,reserved_bags,reserved_kg,status").not("processing_order_id", "is", null).order("created_at"),
     db.from("ecx_checks").select("id,check_number,processing_request_id,processing_order_id,client_id,lot_id,checked_on,result,reference_number,inspector_name,notes,created_at,updated_at").order("checked_on", { ascending: false }),
     db.from("clients").select("id,code,legal_name,tin,active"),
-    db.from("coffee_lots").select("id,lot_number,receipt_id,client_id,coffee_type,lot_category,parent_lot_id,source_processing_order_id,bag_count,quantity_kg,section,status"),
-    db.from("authorized_representatives").select("id,client_id,full_name,identity_number,phone,valid_from,valid_to,active").order("full_name"),
+    db.from("coffee_lots").select("id,lot_number,receipt_id,client_id,coffee_type,ownership_type,lot_category,parent_lot_id,source_processing_order_id,bag_count,quantity_kg,section,status"),
+    db.from("authorized_representatives").select("id,client_id,agreement_id,identity_type,full_name,identity_number,phone,valid_from,valid_to,active").order("full_name"),
     db.from("profiles").select("id,full_name,role,active").order("full_name"),
     db.from("warehouse_receipts").select("id,receipt_number,grade,origin,crop_year,bag_weight_kg"),
   ]);
@@ -514,10 +550,11 @@ export async function loadProcessingData(): Promise<ProcessingData> {
   return {
     requests: rows.map((item) => ({
       id: item.id, requestNumber: item.request_number, createdById: item.created_by, clientDatabaseId: item.client_id ?? undefined,
-      lotDatabaseId: item.lot_id ?? undefined, noteNumber: item.request_note_number, requestDate: item.request_date, client: item.client_name,
+      lotDatabaseId: item.lot_id ?? undefined, noteNumber: item.request_note_number ?? "", requestDate: item.request_date, client: item.client_name,
       lot: item.lot_reference, coffeeType: item.coffee_type === "WASHED" ? "Washed" : "Unwashed / UG",
       preparationType: item.requested_preparation_type, grade: item.grade, requestedBags: item.requested_bags,
       requestedKg: Number(item.requested_kg), certifications: item.certifications, otherCertification: item.other_certification ?? "",
+      product: item.product, expectedKg: item.expected_kg == null ? undefined : Number(item.expected_kg), expectedCoffeeType: item.expected_coffee_type, expectedGrade: item.expected_grade,
       requester: item.requester_name, checker: item.checker_name, approver: item.approver_name, notes: item.notes ?? "",
       scannedDocumentAttached: item.scanned_document_attached, status: item.status,
       queuedAs: item.queued_order_id ? orderById.get(item.queued_order_id)?.order_number : undefined,
@@ -531,11 +568,17 @@ export async function createProcessingRequest(request: ProcessingRequest, lines:
   const db = createSupabaseClient();
   const client = await db.from("clients").select("id,legal_name").eq("id", request.clientDatabaseId).eq("active", true).maybeSingle();
   if (client.error || !client.data) throw new Error(friendlyDatabaseError(client.error, "The selected client is no longer available."));
-  const { data, error } = await db.rpc("create_and_submit_processing_request", {
-    p_header: { noteNumber: request.noteNumber, requestDate: request.requestDate, clientId: client.data.id, clientName: client.data.legal_name, certifications: request.certifications, otherCertification: request.otherCertification, requester: request.requester, checker: request.checker, approver: request.approver, notes: request.notes, scannedDocumentAttached: request.scannedDocumentAttached },
+  const { data, error } = await db.rpc("save_processing_request", {
+    p_header: { noteNumber: request.noteNumber, requestDate: request.requestDate, clientId: client.data.id, clientName: client.data.legal_name, certifications: request.certifications, otherCertification: request.otherCertification, requester: request.requester, checker: request.checker, approver: request.approver, notes: request.notes, scannedDocumentAttached: request.scannedDocumentAttached, product: request.product, expectedKg: request.expectedKg, expectedCoffeeType: request.expectedCoffeeType, expectedGrade: request.expectedGrade },
     p_lines: lines.map((line) => ({ lotId: line.lotDatabaseId, preparationType: line.preparationType, grade: line.grade, requestedBags: line.requestedBags, requestedKg: line.requestedKg, certifications: line.certifications, specialInstruction: line.specialInstruction, remark: line.remark })),
   });
-  if (error) throw new Error(friendlyDatabaseError(error, "The processing request could not be saved."));
+  if (error?.code === "PGRST202") {
+    throw new Error("This database does not have the processing save function. Ask your ERP administrator to check the database deployment.");
+  }
+  if (error) {
+    const fallback = error.code === "P0001" ? error.message : "The processing request could not be saved.";
+    throw new Error(friendlyDatabaseError(error, fallback));
+  }
   return String((data as { request_number: string }).request_number);
 }
 
@@ -596,11 +639,11 @@ export async function saveEcxCheck(input: { id?: string; processingRequestId: st
   return data as EcxCheckRow;
 }
 
-export type DispatchRow = { id: string; dispatch_number: string; lot_id: string; client_id: string; representative_id: string; quantity_kg: number; bag_count: number; invoices_paid: boolean; credit_approved: boolean; documents_ready: boolean; weighbridge_ready: boolean; legal_or_quality_hold: boolean; status: string; prepared_by: string; approved_by: string | null; dispatch_date: string; dispatch_reason: string; destination: string | null; documents_reference: string | null; weighbridge_reference: string | null; notes: string | null; posted_at: string | null };
+export type DispatchRow = { vehicle_plate?: string | null; trailer_plate?: string | null; driver_name?: string | null; gross_weight_kg?: number | null; vehicle_tare_weight_kg?: number | null; empty_bag_weight_kg?: number | null; id: string; dispatch_number: string; lot_id: string; client_id: string; representative_id: string; quantity_kg: number; bag_count: number; invoices_paid: boolean; credit_approved: boolean; documents_ready: boolean; weighbridge_ready: boolean; legal_or_quality_hold: boolean; status: string; prepared_by: string; approved_by: string | null; dispatch_date: string; dispatch_reason: string; destination: string | null; documents_reference: string | null; weighbridge_reference: string | null; notes: string | null; posted_at: string | null };
 export type DispatchLineRow = { id: string; dispatch_id: string; line_number: number; lot_id: string; bag_count: number; quantity_kg: number };
 export type StockReservationRow = { id: string; dispatch_id: string | null; processing_order_id: string | null; lot_id: string; reserved_bags: number; reserved_kg: number; status: "ACTIVE" | "CONSUMED" | "RELEASED" };
 export type CreditOverrideRow = { id: string; dispatch_id: string; amount_etb: number; expires_on: string; reason: string; document_reference: string; status: "PENDING" | "APPROVED" | "REJECTED" | "EXPIRED"; requested_by: string; decided_by: string | null };
-export type EcxTransferRow = { id: string; transfer_number: string; lot_id: string; client_id: string; source_warehouse_id: string; destination_warehouse_id: string; sent_kg: number; sent_bags: number | null; received_kg: number | null; vehicle_plate: string | null; status: "IN_TRANSIT" | "RECEIVED" | "REVERSED"; sent_at: string; received_at: string | null; variance_approved_by: string | null; prepared_by: string; transfer_reference: string | null; driver_name: string | null; seal_number: string | null; expected_arrival_on: string | null; departure_document_reference: string | null; destination_document_reference: string | null };
+export type EcxTransferRow = { gate_exit_status?: "LEGACY" | "PENDING" | "VERIFIED"; gate_exit_number?: string | null; id: string; transfer_number: string; lot_id: string; client_id: string; source_warehouse_id: string; destination_warehouse_id: string; sent_kg: number; sent_bags: number | null; received_kg: number | null; vehicle_plate: string | null; status: "IN_TRANSIT" | "RECEIVED" | "REVERSED"; sent_at: string; received_at: string | null; variance_approved_by: string | null; prepared_by: string; transfer_reference: string | null; driver_name: string | null; seal_number: string | null; expected_arrival_on: string | null; departure_document_reference: string | null; destination_document_reference: string | null };
 export type DispatchWarehouseRow = { id: string; code: string; name: string; location: string; active: boolean };
 export type DispatchData = { dispatches: DispatchRow[]; lines: DispatchLineRow[]; reservations: StockReservationRow[]; credits: CreditOverrideRow[]; ecxTransfers: EcxTransferRow[]; warehouses: DispatchWarehouseRow[]; clients: ClientRow[]; lots: LotRow[]; representatives: RepresentativeRow[]; profiles: ProfileRow[]; agreements: { id: string; client_id: string; agreement_number: string; effective_from: string; effective_to: string | null; status: string }[] };
 
@@ -611,11 +654,11 @@ export async function loadDispatchData(): Promise<DispatchData> {
     db.from("dispatch_lines").select("*").order("line_number"),
     db.from("stock_reservations").select("*").order("created_at"),
     db.from("credit_overrides").select("*").order("created_at", { ascending: false }),
-    db.from("ecs_transfers").select("id,transfer_number,lot_id,client_id,source_warehouse_id,destination_warehouse_id,sent_kg,sent_bags,received_kg,vehicle_plate,status,sent_at,received_at,variance_approved_by,prepared_by,transfer_reference,driver_name,seal_number,expected_arrival_on,departure_document_reference,destination_document_reference").order("sent_at", { ascending: false }),
+    db.from("ecs_transfers").select("id,transfer_number,lot_id,client_id,source_warehouse_id,destination_warehouse_id,sent_kg,sent_bags,received_kg,vehicle_plate,status,sent_at,received_at,variance_approved_by,prepared_by,transfer_reference,driver_name,seal_number,expected_arrival_on,departure_document_reference,destination_document_reference,gate_exit_status,gate_exit_number").order("sent_at", { ascending: false }),
     db.from("warehouses").select("id,code,name,location,active").eq("active", true).order("name"),
     db.from("clients").select("id,code,legal_name,tin,phone,email,active").order("legal_name"),
     db.from("coffee_lots").select("id,lot_number,receipt_id,warehouse_id,client_id,coffee_type,bag_count,quantity_kg,section,status,certification_status,certification_schemes,certificate_number,certification_issuer,certification_valid_from,certification_valid_to").order("lot_number"),
-    db.from("authorized_representatives").select("id,client_id,full_name,identity_number,phone,valid_from,valid_to,active").order("full_name"),
+    db.from("authorized_representatives").select("id,client_id,agreement_id,identity_type,full_name,identity_number,phone,valid_from,valid_to,active").order("full_name"),
     db.from("profiles").select("id,full_name,role,active").order("full_name"),
     db.from("agreements").select("id,client_id,agreement_number,effective_from,effective_to,status"),
   ]);
@@ -678,43 +721,98 @@ export async function receiveEcxTransfer(input: { transferId: string; receivedKg
   return data as string;
 }
 
-export type InvoiceRow = { id: string; invoice_number: string; client_id: string; tariff_version: string; subtotal_etb: number; tax_etb: number; total_etb: number; status: string; issued_on: string | null; due_on: string | null; created_at: string; line_snapshot: { service_event_id?: string; service_type?: string; description: string; quantity: number; rate_etb: number; amount_etb?: number; reference_id?: string | null; reference_type?: string | null }[] };
+export type InvoiceRow = { credit_etb: number; id: string; invoice_number: string; client_id: string; tariff_version: string; subtotal_etb: number; tax_etb: number; total_etb: number; status: string; issued_on: string | null; due_on: string | null; created_at: string; line_snapshot: { service_event_id?: string; service_type?: string; description: string; quantity: number; rate_etb: number; amount_etb?: number; reference_id?: string | null; reference_type?: string | null }[] };
 export type PaymentRow = { id: string; payment_number: string; invoice_id: string; client_id: string; amount_etb: number; bank_reference: string; paid_at: string; direction: string; payment_method: string; payer_name: string | null; financial_institution: string | null; payment_note: string | null };
 export type ServiceEventRow = { id: string; client_id: string; service_type: string; description: string; quantity: number; unit_price: number; total_amount: number; reference_id: string | null; reference_type: string | null; service_date: string; unit_label: string; invoice_id: string | null; status: string; created_at: string };
-export type StorageRentRecordRow = { id: string; rent_number: string; client_id: string; lot_id: string; storage_category: string; charge_start_on: string; billed_through_on: string | null; status: string; evidence_reference: string | null; note: string | null; recorded_by: string; created_at: string; updated_at: string };
+export type StorageRentRecordRow = { id: string; rent_number: string; client_id: string; lot_id: string; storage_category: string; charge_start_on: string; billed_through_on: string | null; status: string; evidence_reference: string | null; note: string | null; recorded_by: string; created_at: string; updated_at: string; tariff_version?: string; bag_weight_kg?: number; category_start_on?: string };
+export type RentOverviewRow = {
+  lotId: string; lotNumber: string; clientId: string; quantityKg: number; bags: number;
+  parentLotId: string | null; rentId: string | null; category: string | null; categoryStart: string | null;
+  tariffVersion: string | null; bagWeightKg: number | null; billedThrough: string | null;
+  nextUnbilled: string | null; accrued: number | null; today: StorageQuoteRow | null;
+  freeUntil: string | null; inherited: boolean; error: string | null;
+};
+export type BillingServiceRate = { id: string; tariff_version_id: string; service_code: string; description: string; unit_label: string; unit_price: number; effective_from: string; effective_to: string | null; active: boolean };
+export type PriceServiceDraft = Pick<BillingServiceRate, "service_code" | "description" | "unit_label" | "unit_price">;
 export type TariffLineItemRow = { id: string; tariff_version_id: string; category: string; age_start_days: number; age_end_days: number | null; daily_rate_per_unit: number; certified: boolean; source_clause: string | null; source_pdf_page: number | null };
 export type StorageQuoteRow = { date: string; openingBags: number; movementBags: number; closingBags: number; openingKg: number; movementKg: number; closingKg: number; ageDay: number; rate: number; units: number; amount: number; references: string[] };
 export type StorageQuote = { tariffVersion: string; billingBasis: "EQUIVALENT_BAG_FROM_KG" | "FIFTY_EMPTY_BAGS"; bagWeightKg: number; duplicateKey: string; billableBagDays: number; amount: number; rows: StorageQuoteRow[] };
+export type InvoiceCreditRow = { id: string; credit_note_number: string; invoice_id: string; client_id: string; amount_etb: number; status: string; approved_at: string | null; reason: string };
+export type AgreementPricingVersion = { id: string; agreement_id: string; effective_from: string; tariff_version: string; bag_weight_kg: number; status: string; revision: number };
+
 export type FinanceData = {
+  agreementVersions: AgreementPricingVersion[];
+  credits: InvoiceCreditRow[];
   invoices: InvoiceRow[];
   payments: PaymentRow[];
   clients: ClientRow[];
   lots: (LotRow & { received_at: string })[];
   movements: { lot_id: string; bag_delta: number; occurred_at: string; reference_type: string }[];
-  tariffs: { id: string; version_code: string; description: string | null; effective_from: string; effective_to: string | null; active: boolean; verified_by_1: string | null; verified_by_2: string | null }[];
+  tariffs: { id: string; version_code: string; description: string | null; effective_from: string; effective_to: string | null; active: boolean; verified_by_1: string | null; verified_by_2: string | null; invoice_tax_rate: number | null; service_rate_draft: PriceServiceDraft[] }[];
   tariffLineItems: TariffLineItemRow[];
   storageRuns: { id: string; duplicate_key: string; client_id: string; lot_id: string; storage_rent_record_id: string | null; run_number: string; total_amount: number; status: string }[];
   storageRentRecords: StorageRentRecordRow[];
   serviceEvents: ServiceEventRow[];
+  rentOverview: RentOverviewRow[];
+  serviceRates: BillingServiceRate[];
+  agreements: AgreementRow[];
+  profiles: ProfileRow[];
+  currentUserId: string;
+  processingOrders: WarehouseControlData["processingOrders"];
+  receipts: { id: string; agreement_id: string }[];
 };
 
 export async function loadFinanceData(): Promise<FinanceData> {
   const db = createSupabaseClient();
-  const [invoiceResult, paymentResult, clientResult, lotResult, receiptResult, movementResult, tariffResult, tariffLineResult, storageRunResult, storageRentResult, serviceEventResult] = await Promise.all([
-    db.from("invoices").select("id,invoice_number,client_id,tariff_version,subtotal_etb,tax_etb,total_etb,status,issued_on,due_on,created_at,line_snapshot").order("created_at", { ascending: false }),
+  const [invoiceResult, paymentResult, clientResult, lotResult, receiptResult, movementResult, tariffResult, tariffLineResult, storageRunResult, storageRentResult, serviceEventResult, overviewResult, serviceRatesResult, agreementsResult, profilesResult, userId, ordersResult, creditResult, agreementVersionsResult] = await Promise.all([
+    db.from("invoices").select("id,invoice_number,client_id,tariff_version,subtotal_etb,tax_etb,total_etb,credit_etb,status,issued_on,due_on,created_at,line_snapshot").order("created_at", { ascending: false }),
     db.from("payments").select("id,payment_number,invoice_id,client_id,amount_etb,bank_reference,paid_at,direction,payment_method,payer_name,financial_institution,payment_note").order("paid_at", { ascending: false }),
     db.from("clients").select("id,code,legal_name,tin,phone,email,active").order("legal_name"),
     db.from("coffee_lots").select("id,lot_number,receipt_id,client_id,coffee_type,bag_count,quantity_kg,section,status,certification_status,certification_schemes,certificate_number,certification_issuer,certification_valid_from,certification_valid_to").order("lot_number"),
-    db.from("warehouse_receipts").select("id,arrival_at"),
+    db.from("warehouse_receipts").select("id,arrival_at,agreement_id"),
     db.from("stock_movements").select("lot_id,bag_delta,occurred_at,reference_type").order("occurred_at"),
-    db.from("tariff_versions").select("id,version_code,description,effective_from,effective_to,active,verified_by_1,verified_by_2").order("effective_from", { ascending: false }),
+    db.from("tariff_versions").select("id,version_code,description,effective_from,effective_to,active,verified_by_1,verified_by_2,invoice_tax_rate,service_rate_draft").order("effective_from", { ascending: false }),
     db.from("tariff_line_items").select("id,tariff_version_id,category,age_start_days,age_end_days,daily_rate_per_unit,certified,source_clause,source_pdf_page").order("category").order("age_start_days"),
     db.from("storage_billing_runs").select("id,duplicate_key,client_id,lot_id,storage_rent_record_id,run_number,total_amount,status").order("created_at", { ascending: false }),
-    db.from("storage_rent_records").select("id,rent_number,client_id,lot_id,storage_category,charge_start_on,billed_through_on,status,evidence_reference,note,recorded_by,created_at,updated_at").order("created_at", { ascending: false }),
+    db.from("storage_rent_records").select("id,rent_number,client_id,lot_id,storage_category,charge_start_on,billed_through_on,status,evidence_reference,note,recorded_by,created_at,updated_at,tariff_version,bag_weight_kg,category_start_on").order("created_at", { ascending: false }),
     db.from("service_events").select("id,client_id,service_type,description,quantity,unit_price,total_amount,reference_id,reference_type,service_date,unit_label,invoice_id,status,created_at").order("created_at", { ascending: false }),
+    db.rpc("billing_rent_overview"),
+    db.from("service_rate_catalog").select("id,tariff_version_id,service_code,description,unit_label,unit_price,effective_from,effective_to,active").order("description"),
+    db.from("agreements").select("id,client_id,family_id,renewed_from_id,agreement_number,effective_from,effective_to,tariff_version,default_bag_weight_kg,status").order("effective_from", { ascending: false }),
+    db.from("profiles").select("id,full_name,role,active").eq("active", true),
+    currentUserId(),
+    db.from("processing_orders").select("id,order_number,client_id,lot_id,status").eq("status", "POSTED"),
+    db.from("invoice_adjustments").select("id,credit_note_number,invoice_id,client_id,amount_etb,status,approved_at,reason").order("created_at", { ascending: false }),
+    db.from("agreement_versions").select("id,agreement_id,effective_from,tariff_version,bag_weight_kg,status,revision").eq("status", "APPROVED"),
   ]);
+  const failedRequest = [
+    { label: "agreement price versions", error: agreementVersionsResult.error },
+    { label: "invoice credits", error: creditResult.error },
+    { label: "invoices", error: invoiceResult.error },
+    { label: "payments", error: paymentResult.error },
+    { label: "clients", error: clientResult.error },
+    { label: "coffee stock", error: lotResult.error },
+    { label: "receiving records", error: receiptResult.error },
+    { label: "stock movements", error: movementResult.error },
+    { label: "price versions", error: tariffResult.error },
+    { label: "storage rates", error: tariffLineResult.error },
+    { label: "storage calculations", error: storageRunResult.error },
+    { label: "rent records", error: storageRentResult.error },
+    { label: "service charges", error: serviceEventResult.error },
+    { label: "rent overview", error: overviewResult.error },
+    { label: "service prices", error: serviceRatesResult.error },
+    { label: "agreements", error: agreementsResult.error },
+    { label: "staff references", error: profilesResult.error },
+    { label: "processing references", error: ordersResult.error },
+  ].find((request) => request.error);
+  if (failedRequest?.error) {
+    throw new Error(friendlyDatabaseError(failedRequest.error,
+      `Billing could not load ${failedRequest.label}. Retry, or ask your administrator to check the billing database setup.`));
+  }
   const receiptDates = new Map((receiptResult.data ?? []).map((item) => [item.id, item.arrival_at]));
   return {
+    agreementVersions: result(agreementVersionsResult.data as AgreementPricingVersion[] | null, agreementVersionsResult.error),
+    credits: result(creditResult.data as InvoiceCreditRow[] | null, creditResult.error),
     invoices: result(invoiceResult.data as InvoiceRow[] | null, invoiceResult.error),
     payments: result(paymentResult.data as PaymentRow[] | null, paymentResult.error),
     clients: result(clientResult.data as ClientRow[] | null, clientResult.error),
@@ -725,6 +823,13 @@ export async function loadFinanceData(): Promise<FinanceData> {
     storageRuns: result(storageRunResult.data as FinanceData["storageRuns"] | null, storageRunResult.error),
     storageRentRecords: result(storageRentResult.data as StorageRentRecordRow[] | null, storageRentResult.error),
     serviceEvents: result(serviceEventResult.data as ServiceEventRow[] | null, serviceEventResult.error),
+    rentOverview: result(overviewResult.data as RentOverviewRow[] | null, overviewResult.error),
+    serviceRates: result(serviceRatesResult.data as BillingServiceRate[] | null, serviceRatesResult.error),
+    agreements: result(agreementsResult.data as AgreementRow[] | null, agreementsResult.error),
+    profiles: result(profilesResult.data as ProfileRow[] | null, profilesResult.error),
+    currentUserId: userId,
+    receipts: result(receiptResult.data as FinanceData["receipts"] | null, receiptResult.error),
+    processingOrders: result(ordersResult.data as WarehouseControlData["processingOrders"] | null, ordersResult.error),
   };
 }
 
@@ -777,7 +882,7 @@ export async function loadManagementData() {
     db.from("clients").select("id,code,legal_name"),
     db.from("arrears_cases").select("id,case_number,client_id,invoice_id,stage,outstanding_etb,opened_on,oldest_due_on,next_action_on,assigned_to,notes,closed_at,created_at,updated_at").order("created_at", { ascending: false }),
     db.from("arrears_case_events").select("id,case_id,from_stage,to_stage,note,action_by,created_at").order("created_at", { ascending: false }),
-    laboratoryDatabaseEnabled ? db.from("lab_samples").select("id,sample_code") : Promise.resolve({ data: [] as { id: string; sample_code: string }[] }),
+    laboratoryDatabaseEnabled ? db.from("lab_samples").select("id,sample_code") : Promise.resolve({ data: [] as { id: string; sample_code: string }[], error: null }),
     db.rpc("list_admin_users"),
   ]);
   const references = new Map<string, string>();
@@ -851,7 +956,7 @@ export async function uploadBusinessDocument(file: File, documentType: string, r
   const documentNumber = String(numberResult.data);
   const checksum = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", await file.arrayBuffer()))).map((byte) => byte.toString(16).padStart(2, "0")).join("");
   const safeName = file.name.replace(/[^a-zA-Z0-9._-]/g, "_");
-  const objectPath = `${userId}/${documentNumber}-${safeName}`;
+  const objectPath = `${userId}/${reference.type === "LAB_SAMPLE" ? "laboratory/" : ""}${documentNumber}-${safeName}`;
   const upload = await db.storage.from("erp-documents").upload(objectPath, file, { contentType: file.type || "application/octet-stream", upsert: false });
   if (upload.error) throw new Error(upload.error.message);
   const { error } = await db.from("documents").insert({ document_number: documentNumber, document_type: documentType, reference_type: reference.type, reference_id: reference.id, version: Number(previousResult.data?.version ?? 0) + 1, previous_version_id: previousResult.data?.id ?? null, object_path: objectPath, file_name: file.name, mime_type: file.type || "application/octet-stream", size_bytes: file.size, checksum_sha256: checksum, status: "DRAFT", uploaded_by: userId });
@@ -906,7 +1011,7 @@ export async function loadOperationalReport(title: string) {
   return [headers.map(escape).join(","), ...rows.map((row) => headers.map((header) => escape(row[header])).join(","))].join("\n");
 }
 
-export type ReportType = "Stock" | "Receipts" | "Processing" | "Dispatch" | "Billing" | "Storage Loss" | "Bags" | "Labour" | "Generator" | "Arrears" | "Documents" | "Audit";
+export type ReportType = "Stock" | "Receipts" | "Processing" | "Dispatch" | "Quantity Issues" | "Billing" | "Storage Loss" | "Bags" | "Labour" | "Generator" | "Arrears" | "Documents" | "Audit";
 export type ReportTable = { columns: string[]; rows: { id: string; clientId: string; date: string; values: string[] }[] };
 
 export async function loadReportTable(type: ReportType, filters: { from: string; to: string; clientId: string }): Promise<ReportTable> {
@@ -945,6 +1050,63 @@ export async function loadReportTable(type: ReportType, filters: { from: string;
     const { data, error } = await query;
     const rows = result(data, error) as { id: string; order_number: string; completion_number: string | null; client_id: string; created_at: string; input_kg: number; accepted_client_kg: number; client_reject_kg: number; process_loss_kg: number; status: string }[];
     return { columns: ["Date", "Order", "Client", "Input KG", "Processed KG", "Reject KG", "Loss KG", "Status"], rows: rows.map((row) => ({ id: row.id, clientId: row.client_id, date: row.created_at.slice(0, 10), values: [row.created_at.slice(0, 10), row.completion_number ?? row.order_number, clientName(row.client_id), Number(row.input_kg).toLocaleString(), Number(row.accepted_client_kg).toLocaleString(), Number(row.client_reject_kg).toLocaleString(), Number(row.process_loss_kg).toLocaleString(), row.status.replaceAll("_", " ")] })) };
+  }
+
+  if (type === "Quantity Issues") {
+    let checksQuery = db.from("quantity_checks")
+      .select("stage,client_id,expected_kg,measured_kg,expected_bags,measured_bags,status,recorded_at");
+    let jobsQuery = db.from("coffee_transform_jobs").select("job_type,client_id,status,created_at");
+    if (filters.from) {
+      checksQuery = checksQuery.gte("recorded_at", `${filters.from}T00:00:00`);
+      jobsQuery = jobsQuery.gte("created_at", `${filters.from}T00:00:00`);
+    }
+    if (filters.to) {
+      checksQuery = checksQuery.lte("recorded_at", `${filters.to}T23:59:59`);
+      jobsQuery = jobsQuery.lte("created_at", `${filters.to}T23:59:59`);
+    }
+    if (filters.clientId) {
+      checksQuery = checksQuery.eq("client_id", filters.clientId);
+      jobsQuery = jobsQuery.eq("client_id", filters.clientId);
+    }
+    const [checkResult, jobResult] = await Promise.all([checksQuery, jobsQuery]);
+    const checks = result(checkResult.data, checkResult.error);
+    const jobs = result(jobResult.data, jobResult.error);
+    const labels = [
+      ["ARRIVAL", "Receiving"], ["PROCESSING_INTAKE", "Processing intake"],
+      ["PROCESSING_OUTPUT", "Processing output"], ["DISPATCH_EXIT", "Dispatch exit"],
+      ["REBAG", "Rebagging"], ["BLEND", "Blending (ሳቢያ)"],
+    ] as const;
+    const summary = new Map(labels.map(([key, label]) => [key, {
+      key, label, checked: 0, issues: 0, shortageKg: 0, overageKg: 0, pending: 0,
+    }]));
+    for (const check of checks) {
+      const row = summary.get(check.stage);
+      if (!row) continue;
+      const kgDifference = Number(check.expected_kg) - Number(check.measured_kg);
+      const bagDifference = check.stage !== "PROCESSING_OUTPUT" && check.expected_bags !== check.measured_bags;
+      row.checked += 1;
+      if (Math.abs(kgDifference) > 0.0005 || bagDifference) row.issues += 1;
+      row.shortageKg += Math.max(kgDifference, 0);
+      row.overageKg += Math.max(-kgDifference, 0);
+      if (check.status === "PENDING") row.pending += 1;
+    }
+    for (const job of jobs) {
+      const row = summary.get(job.job_type);
+      if (!row) continue;
+      row.checked += 1;
+      if (job.status === "REJECTED") row.issues += 1;
+      if (job.status === "PENDING") row.pending += 1;
+    }
+    return {
+      columns: ["Service", "Checks / jobs", "Differences / rejected", "Shortage KG", "Overage KG", "Awaiting review", "Issue rate"],
+      rows: [...summary.values()].sort((a, b) => b.issues - a.issues || b.shortageKg - a.shortageKg)
+        .map((row) => ({ id: row.key, clientId: "", date: "", values: [
+          row.label, String(row.checked), String(row.issues),
+          Number(row.shortageKg.toFixed(3)).toLocaleString(),
+          Number(row.overageKg.toFixed(3)).toLocaleString(), String(row.pending),
+          row.checked ? `${Math.round(row.issues / row.checked * 100)}%` : "—",
+        ] })),
+    };
   }
 
   if (type === "Dispatch") {
@@ -1298,7 +1460,7 @@ export async function postStorageRentBilling(input: {
     p_tariff_version: input.tariffVersion,
   });
   if (error) throw new Error(friendlyDatabaseError(error, "Warehouse rent billing could not be posted."));
-  return data as { rent_record_id: string; storage_billing_run_id: string; period_start: string; period_end: string };
+  return data as { rent_record_id: string; storage_billing_run_id: string; period_start: string; period_end: string; run_ids?: string[] };
 }
 
 export async function postEcsTransfer(input: {
@@ -1338,14 +1500,18 @@ export async function postOwnershipTransfer(input: {
   destinationClientId: string;
   quantityKg: number;
   signedInstructionPath: string;
-  haykedApprovedBy: string;
+  bagCount: number;
+  sourceConfirmed: boolean;
+  destinationConfirmed: boolean;
 }) {
-  const { data, error } = await createSupabaseClient().rpc("post_ownership_transfer", {
+  const { data, error } = await createSupabaseClient().rpc("request_ownership_transfer", {
     p_source_lot_id: input.sourceLotId,
     p_destination_client_id: input.destinationClientId,
     p_quantity_kg: input.quantityKg,
     p_signed_instruction_path: input.signedInstructionPath,
-    p_hayked_approved_by: input.haykedApprovedBy,
+    p_bag_count: input.bagCount,
+    p_source_confirmed: input.sourceConfirmed,
+    p_destination_confirmed: input.destinationConfirmed,
   });
   if (error) throw new Error(friendlyDatabaseError(error, "Failed to post ownership transfer."));
   return data as string;
@@ -1434,4 +1600,43 @@ export async function validateProcessingSourceLot(lotId: string, clientId: strin
   });
   if (error) throw new Error(friendlyDatabaseError(error, "Source lot validation failed."));
   return Boolean(data);
+}
+
+
+export async function createBillingPriceVersion(input: { sourceId: string; code: string; effectiveFrom: string; storagePrices: Record<string, number> | import("@/app/price-version-rules").StoragePriceDraft[]; services: PriceServiceDraft[]; taxRate: number | null }) {
+  const { data, error } = await createSupabaseClient().rpc("create_billing_price_version", {
+    p_source_id: input.sourceId, p_code: input.code, p_effective_from: input.effectiveFrom,
+    p_storage_prices: input.storagePrices, p_services: input.services, p_tax_rate: input.taxRate,
+  });
+  if (error) throw new Error(error.message);
+  return data as string;
+}
+
+export async function issuePreparedInvoice(invoiceId: string, dueOn: string) {
+  const { data, error } = await createSupabaseClient().rpc("issue_prepared_invoice", { p_invoice_id: invoiceId, p_due_on: dueOn });
+  if (error) throw new Error(error.message);
+  return data as { id: string; status: string };
+}
+
+export async function loadRentCalculation(runId: string) {
+  const { data, error } = await createSupabaseClient().from("storage_billing_run_days")
+    .select("charge_date,closing_kg,billable_units,rate_etb,amount_etb,bag_weight_kg,movement_references,applied_tariff_version")
+    .eq("run_id", runId).order("charge_date");
+  if (error) throw new Error(error.message);
+  return data as { applied_tariff_version: string | null; charge_date: string; closing_kg: number; billable_units: number; rate_etb: number; amount_etb: number; bag_weight_kg: number; movement_references: string[] }[];
+}
+
+export type ViewOverride = { profile_id: string; view_key: string; allowed: boolean };
+
+export async function loadViewOverrides(): Promise<ViewOverride[]> {
+  const { data, error } = await createSupabaseClient().rpc("list_admin_view_overrides");
+  if (error) throw new Error(error.message);
+  return data as ViewOverride[];
+}
+
+export async function setViewOverride(profileId: string, viewKey: string, allowed: boolean | null) {
+  const { error } = await createSupabaseClient().rpc("set_admin_view_override", {
+    p_profile_id: profileId, p_view_key: viewKey, p_allowed: allowed,
+  });
+  if (error) throw new Error(error.message);
 }
