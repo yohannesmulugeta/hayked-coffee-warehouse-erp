@@ -1,6 +1,6 @@
 # Processing and dispatch change review
 
-Implemented locally against the existing working tree. Existing unrelated edits were preserved. The local database updates have now been applied and sign-in verified. No deployment, push, password change, or hosted database change was performed.
+The implementation was initially verified locally against the existing working tree, preserving unrelated edits. On 1 December 2026 the release was pushed to `release/processing-review-20261201`, its database migrations were installed after a rollback-only hosted preflight, and the application was published on the existing live site. No passwords or staff assignments were changed. See `docs/RELEASE_CHECK_2026-12-01.md` for release evidence and remaining manual checks.
 
 ## Implemented behavior
 
