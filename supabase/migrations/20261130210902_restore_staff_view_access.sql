@@ -1,3 +1,8 @@
+-- Existing hosted installations keep their audited access catalog and overrides.
+do $restore$
+begin
+  if to_regprocedure('public.get_my_view_access()') is not null then return; end if;
+  execute $ddl$
 -- Restore the existing application's server-side module access lookup.
 -- Empty overrides preserve every staff member's established role defaults.
 create table private.staff_view_overrides (
@@ -65,3 +70,5 @@ end; $$;
 revoke all on function public.set_admin_view_override(uuid,text,boolean) from public,anon;
 grant execute on function public.set_admin_view_override(uuid,text,boolean) to authenticated;
 notify pgrst,'reload schema';
+$ddl$;
+end $restore$;

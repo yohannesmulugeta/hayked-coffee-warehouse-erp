@@ -43,7 +43,7 @@ returns jsonb language plpgsql security definer set search_path='' as $$
 declare result jsonb; expected numeric; input_kg numeric;
 begin
   perform private.assert_operation_client((p_header->>'clientId')::uuid);
-  perform private.require_role('system_admin','warehouse_manager','processing_supervisor');
+  -- create_processing_request retains the installed request-creation authorization.
   expected:=(p_header->>'expectedKg')::numeric;
   select sum((value->>'requestedKg')::numeric) into input_kg from jsonb_array_elements(p_lines);
   if expected is null or expected<=0 or expected>input_kg or expected::text in ('NaN','Infinity','-Infinity')
@@ -97,7 +97,7 @@ declare
   v_lot_category text;
   v_requires_exception boolean;
 begin
-  perform private.require_role('system_admin', 'warehouse_manager', 'processing_supervisor');
+  perform private.require_role('system_admin','warehouse_manager','warehouse_officer','processing_supervisor','quality_manager','finance_officer');
   select * into v_processing from public.processing_orders where id = p_order_id for update;
   if not found then raise exception 'Processing order not found.'; end if;
   if v_processing.status = 'POSTED' then
@@ -335,7 +335,7 @@ declare
   v_output_id uuid;
   v_count integer := 0;
 begin
-  perform private.require_role('system_admin', 'warehouse_manager');
+  perform private.require_role('system_admin','warehouse_manager','warehouse_officer','processing_supervisor','quality_manager','finance_officer');
   if p_decision not in ('APPROVED', 'REJECTED') or length(btrim(coalesce(p_note, ''))) < 5 then
     raise exception 'A decision and explanatory note are required.';
   end if;
